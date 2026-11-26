@@ -1,6 +1,146 @@
 import { findMod, getSplitEdgeRange } from "@unsonet/js-utils";
 import { isLeaderGlyph } from "../constants";
 
+type BidiType = 'L' | 'R' | 'EN' | 'N';
+
+/**
+ * Класс символа для упрощённого Unicode Bidi.
+ *  R  - арабское/ивритское письмо (блоки 0590-08FF, FB1D-FDFF, FE70-FEFF)
+ *  EN - цифры (в том числе арабо-индийские): внутри RTL-текста идут слева направо
+ *  L  - буквы других письменностей
+ *  N  - пробелы и знаки препинания
+ */
+function getBidiType(char: string): BidiType {
+  const code = char.codePointAt(0) as number;
+
+  if (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x0660 && code <= 0x0669) ||
+    (code >= 0x06f0 && code <= 0x06f9)
+  ) {
+    return 'EN';
+  }
+
+  if (
+    (code >= 0x0590 && code <= 0x08ff) ||
+    (code >= 0xfb1d && code <= 0xfdff) ||
+    (code >= 0xfe70 && code <= 0xfeff)
+  ) {
+    return 'R';
+  }
+
+  return /[\p{L}\p{M}]/u.test(char) ? 'L' : 'N';
+}
+
+/**
+ * PDF хранит текст в визуальном порядке (слева направо на странице).
+ * Для арабского и иврита это порядок "наоборот". Возвращает строку в логическом
+ * порядке чтения - так же, как это делает pdf.js (bidi.js).
+ *
+ * Без RTL-символов строка возвращается без изменений.
+ */
+export function bidiVisualToLogical(text: string): string {
+  if (!text) {
+    return text;
+  }
+
+  const chars = Array.from(text);
+  const types = chars.map(getBidiType);
+  const rtlCount = types.filter((type) => type === 'R').length;
+
+  if (!rtlCount) {
+    return text;
+  }
+
+  // как в pdf.js: меньше 30% RTL-символов - абзац левый, иначе правый
+  const baseLevel = rtlCount / chars.length < 0.3 ? 0 : 1;
+  const baseDirection: 'L' | 'R' = baseLevel === 0 ? 'L' : 'R';
+
+  // направление, в котором символ влияет на соседние нейтральные
+  // (цифры, как и в UBA, влияют как R)
+  const strongDirection = (type: BidiType): 'L' | 'R' | null =>
+    type === 'L' ? 'L' : type === 'R' || type === 'EN' ? 'R' : null;
+
+  const resolved: Array<'L' | 'R'> = [];
+  const levels: number[] = [];
+  let previousStrong: 'L' | 'R' = baseDirection;
+
+  for (let index = 0; index < chars.length; index++) {
+    const type = types[index];
+    const direction = strongDirection(type);
+
+    if (direction) {
+      previousStrong = type === 'EN' ? previousStrong : direction;
+    }
+
+    let level: number;
+
+    if (type === 'R') {
+      level = 1;
+    } else if (type === 'L') {
+      level = baseLevel === 1 ? 2 : 0;
+    } else if (type === 'EN') {
+      // цифры после арабского - внутри RTL-пробега, порядок цифр сохраняется
+      level = baseLevel === 1 || previousStrong === 'R' ? 2 : 0;
+    } else {
+      // нейтральный: если слева и справа одно направление - берёт его,
+      // иначе направление абзаца
+      let next: 'L' | 'R' | null = null;
+
+      for (let cursor = index + 1; cursor < chars.length; cursor++) {
+        const nextDirection = strongDirection(types[cursor]);
+
+        if (nextDirection) {
+          next = nextDirection;
+          break;
+        }
+      }
+
+      const side = previousStrong === next ? previousStrong : baseDirection;
+
+      level = side === 'R' ? 1 : baseLevel === 1 ? 2 : 0;
+    }
+
+    resolved.push(direction || baseDirection);
+    levels.push(level);
+  }
+
+  const items = chars.map((char, index) => ({ char, level: levels[index] }));
+  const maxLevel = Math.max(...levels);
+  const oddLevels = levels.filter((level) => level % 2 === 1);
+
+  if (!oddLevels.length) {
+    return text;
+  }
+
+  const minOddLevel = Math.min(...oddLevels);
+
+  // L2: от самого высокого уровня к самому низкому нечётному
+  // разворачиваем каждую подряд идущую группу символов с уровнем >= текущего
+  for (let level = maxLevel; level >= minOddLevel; level--) {
+    let start = -1;
+
+    for (let index = 0; index <= items.length; index++) {
+      const inside = index < items.length && items[index].level >= level;
+
+      if (inside && start === -1) {
+        start = index;
+      }
+
+      if (!inside && start !== -1) {
+        const reversed = items.slice(start, index).reverse();
+        items.splice(start, index - start, ...reversed);
+        start = -1;
+      }
+    }
+  }
+
+  return items
+    .map((item) => item.char)
+    .join('')
+    .replace(/^[\s\u00a0]+|[\s\u00a0]+$/g, '');
+}
+
 export function updateChars(options) {
     let { item, lineBreakNeeded, spaceNeeded, fontSpaceWidth } = options;
     if (!item) return;
@@ -208,3 +348,4 @@ export function getVisibleAdvance(glyph: any, textHeight: number): number {
     const visible = advance - wordSpacingWidth;
     return visible > 0 ? visible : advance;
 }
+

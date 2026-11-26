@@ -7,6 +7,8 @@ import { calculateToleranceValue } from "./pdf-grid-utils";
 import { isVisibleVector, isSameFillColor } from "./pdf-vector-utils";
 import { DEBUG_LOG } from "./pdf-log";
 
+
+
 /**
  * A title row ("Table: 5 Public Health Outlay ...") is a single line of text whose
  * blocks together cross EVERY interior column boundary, i.e. the row has no cell
@@ -1996,6 +1998,29 @@ export function applyLeaderRowBoundaries(group: any): any {
     group.leaderBoundaries = result;
 
     return group;
+}
+
+export type RuleFrame = {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  proven: boolean;
+};
+
+export type FrameItems = {
+  edges: any[];
+  rectangles: any[];
+  coordinates: any[];
+};
+
+export type PanelTable = {
+  left: number;
+  right: number;
+};
+
+export function getProvenRuleFrames(pageEdges: any[]): RuleFrame[] {
+  return (detectRuleFrames(pageEdges) as RuleFrame[]).filter(frame => frame.proven);
 }
 
 // A ruled frame is a run of long horizontal rules that belong to one table: neighbouring

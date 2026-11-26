@@ -151,6 +151,23 @@ export function isSameFont(a, b) {
         a?.fontName === b?.fontName;
 }
 
+/**
+ * Fragments of one pdf.js text item lie on one line. Their baselines are compared with a tolerance:
+ * the content stream is scaled by the CTM and positions are printed with a limited precision, so
+ * bit-identical y values cannot be expected. Without it every fragment boundary became a line break.
+ */
+export function isSameBaseline(first: any, second: any, textHeight: number): boolean {
+  const tolerance = Math.max(0.05, textHeight * 0.5);
+  return Math.abs(first.transform[5] - second.transform[5]) <= tolerance;
+}
+
+// Numeric cell of a data row: decimals/thousands ("5,664"), a Japanese negative ("△747")
+// or a dash used as an empty value ("―"). Plain integers are NOT numeric here: a row of
+// years ("2012 2013") is a header.
+export function isNumericDataText(text: string): boolean {
+  return /^(?:[-+]?\d+[.,]\d+|[△▲]\d+(?:[.,]\d+)*|[―—–])$/u.test(text.trim());
+}
+
 export function getItemRight(item: any): number {
     const rights = (item?.chars || [])
         .filter(

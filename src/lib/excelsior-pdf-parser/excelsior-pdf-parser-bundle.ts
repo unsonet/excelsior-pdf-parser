@@ -37,6 +37,11 @@ import { filterBlocks } from './filter-blocks';
 import { isHeaderIndicator } from './header-indicator';
 import { createRangeIndex, getBoxRange, getCheckedRange, getTextYRange } from './range-index';
 import { DEBUG_LOG, verifySameResult } from './pdf-log';
+import { bidiVisualToLogical } from './text-chars';
+import { RuleFrame, FrameItems, PanelTable } from './table-group-postprocess';
+
+
+
 // const __filename = fileURLToPath(import.meta.url);
 // const __dirname = dirname(__filename);
 export function init({
@@ -220,6 +225,29 @@ export function init({
           var tableContentItemsCache = {};
           var tableContentItemsCacheSource: Record<string, any> = {};
           var lastActiveCacheKey = null;
+
+          const TRACE_TEXT = 'Acute';
+
+          const traceText = (stage: string): void => {
+            if (!DEBUG_LOG) {
+              return;
+            }
+
+            const compact = (value: any): string => String(value || '').replace(/\s+/g, ' ');
+            const hits = (list: any[]): any[] =>
+              list
+                .filter((item: any) => compact(item?.str).includes(TRACE_TEXT))
+                .map((item: any) => ({
+                  str: compact(item.str),
+                  x: +Number(item.transform?.[4]).toFixed(2),
+                  y: +Number(item.transform?.[5]).toFixed(2),
+                }));
+
+            console.error('[TRACE TEXT]', stage, {
+              items: hits(tableContentItems),
+              cached: hits(Object.values(tableContentItemsCache).flat()),
+            });
+          };
 
           if (debugTrace) {
             debugTrace.cleanupRoots.push(edges, tableContentItems, tableContentItemsCache);
@@ -467,11 +495,36 @@ export function init({
           let pageColumnBorders: Array<{ x: number; yFrom: number; yTo: number }> = [];
           const EMPTY_CLIP: number[] = [Infinity, Infinity, -Infinity, -Infinity];
           const CLIP_TOLERANCE = 1;
+          const loggedLineWidthScales = new Set<string>();
 
           if (debugTrace) {
             debugTrace.cleanupRoots.push(rectangles, rectanglesEdges);
           }
 
+
+          /**
+           * The stroke width is given in user space, so on the page it is scaled by the CTM
+           * exactly like the path coordinates are. Returns the width in page units.
+           */
+          function getEffectiveLineWidth(): number {
+            const [a, b, c, d] = transformMatrix;
+            const scale = Math.sqrt(Math.abs(a * d - b * c));
+            const effectiveWidth = scale > 0 ? current.lineWidth * scale : current.lineWidth;
+
+            if (DEBUG_LOG && Math.abs(scale - 1) > 1e-6) {
+              const key = `${current.lineWidth}:${scale.toFixed(6)}`;
+              if (!loggedLineWidthScales.has(key)) {
+                loggedLineWidthScales.add(key);
+                console.error('[LINE WIDTH]', {
+                  raw: current.lineWidth,
+                  scale: +scale.toFixed(6),
+                  effective: +effectiveWidth.toFixed(3),
+                });
+              }
+            }
+
+            return effectiveWidth;
+          }
 
           function intersectBoxes(first: number[], second: number[]): number[] {
             const box = [
@@ -645,6 +698,8 @@ export function init({
           }
 
           // ===== END OF HELPERS =====
+
+
 
           // ===== BULLETPROOF OPS + getOperatorList =====
           const OPS = pdfjs?.OPS || _OPS;
@@ -1011,7 +1066,7 @@ export function init({
                     [lx, ly] = applyTransformFn([lx, ly], transformMatrix);
                   }
                   let vector;
-                  let lineWidth = current['lineWidth'];
+                  let lineWidth = getEffectiveLineWidth();
                   if (current['x'] == lx) {
                     vector = { y: Math.min(ly, current['y']), x: lx - lineWidth / 2, width: lineWidth, height: Math.abs(ly - current['y']), transform: transformMatrix };
                   } else if (current['y'] == ly) {
@@ -1087,7 +1142,7 @@ export function init({
                   ) {
                     const startX = current['subpathStartX'];
                     const startY = current['subpathStartY'];
-                    const lineWidth = current['lineWidth'];
+                    const lineWidth = getEffectiveLineWidth();
                     let closingVector: any = null;
 
                     if (current['x'] == startX && current['y'] != startY) {
@@ -1752,6 +1807,25 @@ export function init({
                 let newChar = newItemChars?.[0]?.unicode || '';
                 if (isCJKChar(lastChar) && isCJKChar(newChar)) {
                   return false;
+                }
+
+                // Арабские буквы нарисованы отдельными Tj и могут касаться или перекрываться
+                // (соединительные формы). Между такими соседями пробел не нужен.
+                const ARABIC_SCRIPT = /[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\ufb50-\ufdff\ufe70-\ufeff]/;
+
+                if (ARABIC_SCRIPT.test(lastChar) && ARABIC_SCRIPT.test(newChar)) {
+                  const lastLeft = lastItem.transform[4];
+                  const lastRight = getItemRight(lastItem);
+                  const newLeft = newItem.transform[4];
+                  const newRight = getItemRight(newItem);
+
+                  // зазор в сторону, куда идёт чтение потока (поток может идти и вправо, и влево)
+                  const gap = newLeft >= lastLeft ? newLeft - lastRight : lastLeft - newRight;
+                  const touching = Math.max((newItem.height || 0) * 0.12, 0.5);
+
+                  if (gap <= touching) {
+                    return false;
+                  }
                 }
 
                 return !newItemChars?.[0]?.isSpace &&
@@ -2631,6 +2705,21 @@ export function init({
                   }
                 })();
 
+                // Текст сегмента совпал со всем pdf.js-элементом (с точностью до пробелов
+                // по краям): значит, элемент покрыт целиком и достиг конца, даже если
+                // геометрия короче ширины pdf.js на доли пункта. Раньше такой сегмент
+                // не попадал ни в tableContentItems, ни в кэш и терялся.
+                if (!reachedEnd && relatedTextContentItem && similarToRelated) {
+                  DEBUG_LOG &&
+                    console.error('[RELATED END BY TEXT]', {
+                      str: normSegmentStrTrimmed,
+                      segmentRight: +(segment.transform[4] + segment.width).toFixed(3),
+                      relatedRight: +(relatedTextContentItem.transform[4] + relatedTextContentItem.width).toFixed(3),
+                    });
+
+                  reachedEnd = true;
+                }
+
                 // if (skippedLastTextContentItem) {
                 //     let removedIndexes = [];
                 //     let removedItems = [];
@@ -2694,8 +2783,8 @@ export function init({
                         });
                         updateChars({
                           item: prev,
-                          lineBreakNeeded: prev.transform[5] != cur.transform[5],
-                          fontSpaceWidth: fontSpaceWidths[fontName]
+                          lineBreakNeeded: !isSameBaseline(prev, cur, curEffectiveHeight),
+                          fontSpaceWidth: fontSpaceWidths[fontName],
                         });
                       }
 
@@ -3536,9 +3625,12 @@ export function init({
           // Final safety net: catches anything that isn't followed by
           // either `setFont` or `setTextMatrix` (for example, the very last block
           // of text on the page before `endText`).
-          flushStaleTableContentItemsCache();
-          recoverTruncatedTails();
 
+          flushStaleTableContentItemsCache();
+          traceText('A: after ops');
+
+          recoverTruncatedTails();
+          traceText('B: after flush/recover');
           /**
            * Repairs items that lost their last glyph(s) while the interpreter built them
            * ("73,980,669" -> "73,980,66"). pdf.js getTextContent() is an independent source of
@@ -4494,7 +4586,7 @@ export function init({
           }
 
           tableContentItems = separateBorderlessColumns(tableContentItems);
-
+          traceText('C: after separateBorderless');
           for (let index = 1; index < tableContentItems.length; index++) {
             const previousItem = tableContentItems[index - 1];
             const currentItem = tableContentItems[index];
@@ -5832,6 +5924,24 @@ export function init({
               a?.fontName === b?.fontName;
           }
 
+
+          /**
+           * Fragments of one pdf.js text item lie on one line. Their baselines are compared with a tolerance:
+           * the content stream is scaled by the CTM and positions are printed with a limited precision, so
+           * bit-identical y values cannot be expected. Without it every fragment boundary became a line break.
+           */
+          function isSameBaseline(first: any, second: any, textHeight: number): boolean {
+            const tolerance = Math.max(0.05, textHeight * 0.5);
+            return Math.abs(first.transform[5] - second.transform[5]) <= tolerance;
+          }
+
+          // Numeric cell of a data row: decimals/thousands ("5,664"), a Japanese negative ("△747")
+          // or a dash used as an empty value ("―"). Plain integers are NOT numeric here: a row of
+          // years ("2012 2013") is a header.
+          function isNumericDataText(text: string): boolean {
+            return /^(?:[-+]?\d+[.,]\d+|[△▲]\d+(?:[.,]\d+)*|[―—–])$/u.test(text.trim());
+          }
+
           function isRotated90(item) {
             const t = item?.transform;
             if (!t || t.length < 4) return false;
@@ -6318,7 +6428,7 @@ export function init({
                   }
                   rowHasColumnRules = dividerXs.size >= 3;
                 }
-
+                                                            
                 if (
                   textBlocks?.length &&
                   !columnsSignalHeaderEnded &&
@@ -6329,7 +6439,6 @@ export function init({
                       : true)
                   )
                 ) {
-
 
                   let propertiesCounter = countProperties(textBlocks);
                   let currentTargetProperties = targetProperties.filter(prop => Object.keys(propertiesCounter?.[prop] || {})?.length > 1);
@@ -6343,9 +6452,7 @@ export function init({
                   // the same heuristic as an actual data string, and it was moved from
                   // the header to the body of the table.
                   let numericBlocksCount = textBlocks.filter(textBlock =>
-                    /^[-+]?\d+[.,]\d+$/.test(
-                      String(textBlock?.str || '').trim()
-                    )
+                    isNumericDataText(String(textBlock?.str || '')),
                   ).length;
 
                   let isMajorityNumericRow =
@@ -6573,7 +6680,7 @@ export function init({
                     if (hasColsInfo && rowOccupiedCols) {
                       rowOccupiedCols.forEach(c => cumulativeOccupiedCols.add(c));
                     }
-                  }
+                  } 
 
                   //old:headersCombo.push({ rangeStr, textBlocks, isHeader });//BUG 06-sales-order
                 } else {
@@ -7358,9 +7465,14 @@ export function init({
             let sortedRows = [...group.rows].sort((a, b) => b - a);
             let sortedCols = [...group.cols].sort((a, b) => a - b);
             let fullColsCount = sortedCols.length - 1;
+            const lastRowY = sortedRows[sortedRows.length - 1];
+            // Вертикали у нижней рамки заканчиваются не доходя до неё, допуск шире, чем внутри
+            const bottomReach = Math.max(1.5, (group.borderSize || 0.57) * 3);
             let realEdges = (group.edges || []).filter(e => isVisibleVector(e) && !e['_isFakeLine']);
 
-            function analyzeRange(topY, bottomY) {
+            function analyzeRange(topY: number, bottomY: number) {
+              const isTableBottom = Math.abs(bottomY - lastRowY) < 0.01;
+              const bottomTolerance = isTableBottom ? bottomReach : 1;
               let edgesInRange = realEdges.filter(e => e.y <= topY + 1 && e.y >= bottomY - 1);
               let textBlocks = (group.coordinates || []).filter(c => c?.str?.trim() && c.y <= topY + 1 && c.y > bottomY - 1);
               let usedCols = new Set<number>();
@@ -7380,17 +7492,17 @@ export function init({
               // extends to the FULL height of that row, this is direct structural
               // proof that a cell is present here—regardless of where
               // its text physically begins.
-              const fullHeightEdgeXs = [...new Set(
-                realEdges
-                  .filter(e => {
-                    const isVertical = e.width < lineMaxWidth * 2 && e.height > lineMaxWidth;
-                    if (!isVertical) return false;
-                    const edgeTop = e.y + e.height;
-                    const edgeBottom = e.y;
-                    return edgeTop >= topY - 1 && edgeBottom <= bottomY + 1;
-                  })
-                  .map(e => e.x)
-              )].sort((a: any, b: any) => a - b);
+              const fullHeightEdgeXs = [
+                ...new Set(
+                  realEdges
+                    .filter((edge: any) => {
+                      const isVertical = edge.width < lineMaxWidth * 2 && edge.height > lineMaxWidth;
+                      if (!isVertical) return false;
+                      return edge.y + edge.height >= topY - 1 && edge.y <= bottomY + bottomTolerance;
+                    })
+                    .map((edge: any) => edge.x)
+                ),
+              ].sort((a: any, b: any) => a - b);
 
               for (let fi = 0; fi < fullHeightEdgeXs.length - 1; fi++) {
                 const left: any = fullHeightEdgeXs[fi];
@@ -9176,6 +9288,10 @@ export function init({
             return covered;
           }
 
+          function getProvenRuleFrames(pageEdges: any[]): RuleFrame[] {
+            return (detectRuleFrames(pageEdges) as RuleFrame[]).filter(frame => frame.proven);
+          }
+
           // A ruled frame is a run of long horizontal rules that belong to one table: neighbouring
           // rules that are bridged by a vertical rule. A frame with at least one bridge is "proven".
           // Rules that are not connected belong to different tables.
@@ -9287,12 +9403,61 @@ export function init({
 
           // Function for defining cell boundaries
           function getGroups() {
+
+            const traceTableRows = (label: string, groups: any[]): void => {
+              if (!DEBUG_LOG) {
+                return;
+              }
+
+              groups.forEach((group: any, index: number) => {
+                const rows = group.rows || [];
+
+                if (!rows.length || !group.x) {
+                  return;
+                }
+
+                const bottom = Math.min(...rows);
+
+                console.error('[TRACE ROWS]', label, index, {
+                  top: +Math.max(...rows).toFixed(3),
+                  bottom: +bottom.toFixed(3),
+                  rows: rows.length,
+                  headers: Object.keys(group.headerRows || {}),
+                  textBelow: (pageGroups[0]?.coordinates || []).filter(
+                    (block: any) =>
+                      block?.str?.trim() &&
+                      block.y < bottom - 1 &&
+                      block.y > bottom - 40 &&
+                      block.x >= group.x[0] - 1 &&
+                      block.x <= group.x[1] + 1
+                  ).length,
+                });
+              });
+            };
+
             let tolerance = calculateToleranceValue(coordinates);
             const gapBands = getGapBandsBetweenRuledTables(edges);
-
+            const provenFrames = getProvenRuleFrames(edges);
+            const PANEL_AXIS_TOLERANCE = 1.5;
+            const PANEL_MIN_DIVIDER_COVERAGE = 0.85;
+            const PANEL_MIN_TITLES_PER_TABLE = 2;
             let pageGroups = createGroup({ edges, rectangles, coordinates, tolerance: Infinity });
             let tableGroups = createGroup({ edges, rectangles, coordinates, tolerance });
+            traceTableRows('create', tableGroups);
+
+            const panelTableGroups: any[] = [];
+            tableGroups = tableGroups.flatMap(group => {
+              const carved = carveGroupByPanelBands(group);
+              if (!carved) {
+                return [group];
+              }
+              panelTableGroups.push(...carved.panelGroups);
+              return carved.frameGroups;
+            });
+
             tableGroups = splitGroups({ groups: tableGroups, globalGroup: pageGroups[0], downcheck: true });
+
+            traceTableRows('split', tableGroups);
             tableGroups = absorbEnclosedBlocks(tableGroups, pageGroups[0]);
             // Reconstruct missing row boundaries
             tableGroups = tableGroups.map(group => {
@@ -9356,12 +9521,16 @@ export function init({
             });
 
             tableGroups = tableGroups.map(group => constrainGroupToRuledFrame(group));
+            traceTableRows('frame', tableGroups);
             tableGroups = tableGroups.map(group => extendGroupTopBorder(group, pageGroups[0], lineMaxWidth));
             tableGroups = tableGroups.map(group => extendGroupBottomRow(group, pageGroups[0], lineMaxWidth));
+            traceTableRows('extendBottom', tableGroups);
             tableGroups = tableGroups.map(group => extendGroupTopHeaderRow(group, pageGroups[0], tableGroups, lineMaxWidth));
             tableGroups = tableGroups.map(group => collapseEmptyGutterColumns(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => trimUnsupportedTrailingRows(group, lineMaxWidth));//!BUG fpdf_example-1.pdf (the last row of the table is missing)
+            traceTableRows('trimTrailing', tableGroups);
             tableGroups = tableGroups.map((group) => trimTitleBand(group, lineMaxWidth));
+
             tableGroups = tableGroups.map(group => trimFullWidthTitleRow(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => removeFillSeamRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => removeFillPadColumns(group, lineMaxWidth));
@@ -9369,6 +9538,8 @@ export function init({
             tableGroups = tableGroups.map(group => refineTextOnlyTopRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => rebuildUnseparatedRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => applyLeaderRowBoundaries(group));
+
+            tableGroups = [...tableGroups, ...panelTableGroups];
 
             // The order of the tables in the result should correspond to the reading order (from top to bottom on the page), not the order in which they were randomly arranged by clustering.
             tableGroups = [...tableGroups].sort((a, b) => {
@@ -9381,7 +9552,7 @@ export function init({
               const keep = isTableGroup(group, lineMaxWidth);
               return keep;
             });
-
+            traceTableRows('final', tableGroups);
             // Tables without visible borders: search only within text that is not occupied by the found tables
             const recoveredGroups = recoverBorderlessTextTables({
               coordinates,
@@ -10183,24 +10354,51 @@ export function init({
                 if (rowsRanges.length > 1) {
                   const gridTolerance = 1.5;
 
+                  const isRealRule = (edge: any): boolean =>
+                    isVisibleVector(edge) && !edge['_isFakeLine'];
+
                   const verticalSegments = (group.edges || [])
-                    .filter(edge =>
-                      isVisibleVector(edge) &&
-                      !edge['_isFakeLine'] &&
-                      edge.width < lineMaxWidth &&
-                      edge.height > lineMaxWidth
+                    .filter(
+                      (edge: any) =>
+                        isRealRule(edge) &&
+                        edge.width < lineMaxWidth &&
+                        edge.height > lineMaxWidth,
                     )
-                    .map(edge => ({
+                    .map((edge: any) => ({
                       x: edge.x + edge.width / 2,
                       from: edge.y,
-                      to: edge.y + edge.height
+                      to: edge.y + edge.height,
                     }))
-                    .sort((a, b) => a.x - b.x);
+                    .sort((a: any, b: any) => a.x - b.x);
+
+                  // A thick horizontal rule cuts a vertical rule into pieces: one piece ends
+                  // where the rule begins and the next one starts where the rule ends.
+                  const horizontalRules = (group.edges || []).filter(
+                    (edge: any) =>
+                      isRealRule(edge) &&
+                      edge.height < lineMaxWidth &&
+                      edge.width > lineMaxWidth,
+                  );
+
+                  // The gap between two collinear vertical pieces is bridged when a horizontal
+                  // rule crossing this x covers the whole gap (within tolerance).
+                  const isGapBridgedByHorizontalRule = (
+                    x: number,
+                    gapFrom: number,
+                    gapTo: number,
+                  ): boolean =>
+                    horizontalRules.some(
+                      (rule: any) =>
+                        x >= rule.x - gridTolerance &&
+                        x <= rule.x + rule.width + gridTolerance &&
+                        rule.y <= gapFrom + gridTolerance &&
+                        rule.y + rule.height >= gapTo - gridTolerance,
+                    );
 
                   // The lines of a single border may differ by fractions of a point along the X-axis
                   // (47.25 in the header and 46.5 in the blocks).
                   const xClusters: Array<{ x: number; segments: any[] }> = [];
-                  verticalSegments.forEach(segment => {
+                  verticalSegments.forEach((segment: any) => {
                     const lastCluster = xClusters[xClusters.length - 1];
                     if (lastCluster && Math.abs(segment.x - lastCluster.x) <= gridTolerance) {
                       lastCluster.segments.push(segment);
@@ -10212,11 +10410,22 @@ export function init({
                   // Within the cluster, we join adjacent segments into continuous chains.
                   let longestChain: any = null;
                   xClusters.forEach(cluster => {
-                    const sortedSegments = [...cluster.segments].sort((a, b) => a.from - b.from);
+                    const sortedSegments = [...cluster.segments].sort(
+                      (a: any, b: any) => a.from - b.from,
+                    );
                     let currentChain: any = null;
 
-                    sortedSegments.forEach(segment => {
-                      if (currentChain && segment.from <= currentChain.to + gridTolerance) {
+                    sortedSegments.forEach((segment: any) => {
+                      const continuesChain =
+                        currentChain !== null &&
+                        (segment.from <= currentChain.to + gridTolerance ||
+                          isGapBridgedByHorizontalRule(
+                            cluster.x,
+                            currentChain.to,
+                            segment.from,
+                          ));
+
+                      if (continuesChain) {
                         currentChain.to = Math.max(currentChain.to, segment.to);
                       } else {
                         currentChain = { from: segment.from, to: segment.to };
@@ -10224,7 +10433,8 @@ export function init({
 
                       if (
                         !longestChain ||
-                        currentChain.to - currentChain.from > longestChain.to - longestChain.from
+                        currentChain.to - currentChain.from >
+                        longestChain.to - longestChain.from
                       ) {
                         longestChain = { ...currentChain };
                       }
@@ -10232,34 +10442,51 @@ export function init({
                   });
 
                   const gridEdgeRows = group.edgesRows || [];
-
                   if (longestChain && gridEdgeRows.length >= 3) {
                     const gridExtent = Math.max(...gridEdgeRows) - Math.min(...gridEdgeRows);
                     const chainLength = longestChain.to - longestChain.from;
 
                     if (gridExtent > 0 && chainLength >= gridExtent * 0.95) {
-                      const wholeGridRows = groupRows.filter(row =>
-                        row >= longestChain.from - gridTolerance &&
-                        row <= longestChain.to + gridTolerance
+                      const wholeGridRows = groupRows.filter(
+                        row =>
+                          row >= longestChain.from - gridTolerance &&
+                          row <= longestChain.to + gridTolerance,
                       );
 
                       if (wholeGridRows.length > 2) {
+                        DEBUG_LOG &&
+                          console.error('[WHOLE GRID]', {
+                            chain: [+longestChain.from.toFixed(2), +longestChain.to.toFixed(2)],
+                            gridExtent: +gridExtent.toFixed(2),
+                            rows: wholeGridRows.length,
+                          });
                         rowsRanges = [wholeGridRows];
                       }
                     }
                   }
                 }
 
+                const chainedFrameRanges = getChainedFrameRanges(group, groupRows);
+                if (chainedFrameRanges) {
+                  DEBUG_LOG &&
+                    console.error(
+                      '[CHAINED FRAMES]',
+                      chainedFrameRanges.map(range => [+range[0].toFixed(2), +range[range.length - 1].toFixed(2), range.length]),
+                    );
+                  rowsRanges = chainedFrameRanges;
+                }
+
                 traceRanges('chain');
 
                 DEBUG_LOG &&
                   console.error('[ROWS RANGES]', {
+                    groupRowsTail: groupRows.slice(-8).map((row: number) => +row.toFixed(3)),
                     ranges: rowsRanges.map((range: number[]) => ({
-                      top: +range?.[0]?.toFixed(3),
-                      bottom: +range?.[range.length - 1]?.toFixed(3),
+                      top: +range[0].toFixed(3),
+                      bottom: +range[range.length - 1].toFixed(3),
                       rows: range.length,
                     })),
-                    forcedRowSplits: [...forcedRowSplits].map((value: any) => +Number(value).toFixed(3)),
+                    forcedRowSplits: [...forcedRowSplits].map((row: any) => +Number(row).toFixed(3)),
                   });
 
                 let colsRangesGroups = [...Array(rowsRanges.length)].map(() => []);
@@ -10381,6 +10608,10 @@ export function init({
                     // A typical example is the vertical lines of the bottom row, which end
                     // at the same point as the bottom horizontal line.
                     const EDGE_OVERHANG = 0.5;
+                    // Em-бокс текста (y + height) выше самих глифов и может выступать за первую/последнюю
+                    // границу строки на долю высоты шрифта. calculateToleranceValue для таблиц из строк
+                    // и узких полос-разделителей возвращает 0, поэтому для текста берём не меньше этого.
+                    const TEXT_BOX_OVERHANG = 0.25;
                     const rangeTop = Math.max(rowsRange[0], rowsRange[rowsRange.length - 1]);
                     const rangeBottom = Math.min(rowsRange[0], rowsRange[rowsRange.length - 1]);
                     const rangeLeft = Math.min(colsRange[0], colsRange[colsRange.length - 1]);
@@ -10421,15 +10652,29 @@ export function init({
                       return res.isContained && (res.biggestArgument == 1 || res.biggestArgument == null)
                       //&& (block.y + block.height <= rowsRange[0] && block.y >= rowsRange[rowsRange.length - 1]);//BUGFIX for 06-sales-order
                     }) || [];
-                    let coordinates = globalGroup.coordinates?.filter(block => {
-                      let res: any = checkRectangleRanges(
-                        block,
-                        { y: [rowsRange[0], rowsRange[rowsRange.length - 1]], x: [colsRange[0], colsRange[colsRange.length - 1]] },
-                        { axis: 'y', strict: true, strictIntersecting: true, strictContained: true, tolerance }
-                      );
-                      return res.isContained && (res.biggestArgument == 1 || res.biggestArgument == null)
-                      //&& (block.y + block.height <= rowsRange[0] && block.y >= rowsRange[rowsRange.length - 1]);//BUGFIX for 06-sales-order
-                    }) || [];
+
+                    let coordinates =
+                      globalGroup.coordinates?.filter((block: any) => {
+                        const blockTolerance = Math.max(tolerance, (block.height || 0) * TEXT_BOX_OVERHANG);
+
+                        let res: any = checkRectangleRanges(
+                          block,
+                          {
+                            y: [rowsRange[0], rowsRange[rowsRange.length - 1]],
+                            x: [colsRange[0], colsRange[colsRange.length - 1]],
+                          },
+                          {
+                            axis: 'y',
+                            strict: true,
+                            strictIntersecting: true,
+                            strictContained: true,
+                            tolerance: blockTolerance,
+                          }
+                        );
+
+                        return res.isContained && (res.biggestArgument == 1 || res.biggestArgument == null);
+                        //&& (block.y + block.height <= rowsRange[0] && block.y >= rowsRange[rowsRange.length - 1]);//BUGFIX for 06-sales-order
+                      }) || [];
 
                     // The filters above only consider the Y range. A table located NEXT TO IT
                     // (same rows, different columns) would otherwise end up in a subgroup, receive someone else’s
@@ -10468,6 +10713,28 @@ export function init({
                         });
                     }
 
+                    if (DEBUG_LOG) {
+                      const zoneTop = rowsRange[0];
+
+                      console.error('[SPLIT INPUT]', {
+                        rowsHead: rowsRange.slice(0, 4).map((row: number) => +row.toFixed(3)),
+                        rowsLast: +rowsRange[rowsRange.length - 1].toFixed(3),
+                        tolerance: +Number(tolerance).toFixed(3),
+                        coordinates: coordinates.length,
+                        nearTop: (globalGroup.coordinates || [])
+                          .filter(
+                            (block: any) =>
+                              block?.str?.trim() && block.y >= zoneTop - 15 && block.y <= zoneTop + 30
+                          )
+                          .map((block: any) => ({
+                            str: String(block.str).trim().slice(0, 18),
+                            bottom: +block.y.toFixed(2),
+                            top: +(block.y + block.height).toFixed(2),
+                            included: coordinates.includes(block),
+                          })),
+                      });
+                    }
+
                     let newTableGroups = createGroup({
                       edges: edges, //101
                       rectangles: rectangles, //12
@@ -10475,6 +10742,77 @@ export function init({
                       tolerance,
                       assuredRows: [...rowsRange]//BUGFIX //12
                     });
+
+                    DEBUG_LOG &&
+                      newTableGroups.forEach((item: any, index: number) =>
+                        console.error('[SPLIT OUTPUT]', index, {
+                          rowsHead: [...(item.rows || [])]
+                            .sort((a: number, b: number) => b - a)
+                            .slice(0, 4)
+                            .map((row: number) => +row.toFixed(3)),
+                          headers: Object.keys(item.headerRows || {}),
+                          coordinates: item.coordinates?.length,
+                        })
+                      );
+
+                    // Внешние линии таблицы (верхняя и нижняя рамка) лежат на толщину линии
+                    // за границей диапазона строк и не проходят фильтр strictContained выше.
+                    // Без них constrainGroupToRuledFrame принимает ближайшую внутреннюю линию
+                    // за низ таблицы и отрезает последние строки как "подпись под таблицей".
+                    // Добавляем их в готовые группы - строки и колонки при этом не меняются.
+                    const OUTER_RULE_REACH = Math.max(lineMaxWidth, 2);
+                    const sourceWidth =
+                      Number.isFinite(sourceLeft) && Number.isFinite(sourceRight)
+                        ? sourceRight - sourceLeft
+                        : 0;
+                    const outerRules =
+                      sourceWidth > 0
+                        ? (globalGroup.edges || []).filter((edge: any) => {
+                          if (!isVisibleVector(edge) || edge['_isFakeLine']) {
+                            return false;
+                          }
+
+                          if (!(edge.height < lineMaxWidth && edge.width > lineMaxWidth)) {
+                            return false;
+                          }
+
+                          const center = edge.y + edge.height / 2;
+                          const aboveRange = center - rangeTop;
+                          const belowRange = rangeBottom - center;
+
+                          const isJustOutside =
+                            (aboveRange > 0 && aboveRange <= OUTER_RULE_REACH) ||
+                            (belowRange > 0 && belowRange <= OUTER_RULE_REACH);
+
+                          if (!isJustOutside) {
+                            return false;
+                          }
+
+                          // линия идёт почти на всю ширину таблицы
+                          const overlap =
+                            Math.min(edge.x + edge.width, sourceRight) -
+                            Math.max(edge.x, sourceLeft);
+
+                          return overlap >= sourceWidth * 0.85;
+                        })
+                        : [];
+
+                    if (outerRules.length) {
+                      DEBUG_LOG &&
+                        console.error('[OUTER RULES ADDED]', {
+                          count: outerRules.length,
+                          rangeTop: +rangeTop.toFixed(3),
+                          rangeBottom: +rangeBottom.toFixed(3),
+                          centers: outerRules.map((edge: any) => +(edge.y + edge.height / 2).toFixed(3)),
+                        });
+
+                      newTableGroups.forEach((item: any) => {
+                        item.edges = uniqueArr(
+                          [...(item.edges || []), ...outerRules],
+                          ['x', 'y', 'width', 'height']
+                        );
+                      });
+                    }
 
                     prev = [
                       ...prev,
@@ -10657,6 +10995,585 @@ export function init({
               }, []);
             }
 
+            /**
+ * Real vertical rules that run through (almost) the whole height of the group are column borders.
+ * The text-based collapsing of empty columns must not remove them (it merges consecutive borders
+ * that have no text between them into one).
+ */
+            function restoreFullHeightRuleColumns(cols: number[], group: any): number[] {
+              const rows: number[] = group.rows || [];
+              if (rows.length < 2) {
+                return cols;
+              }
+              const top = Math.max(...rows);
+              const bottom = Math.min(...rows);
+              const height = top - bottom;
+              if (!(height > 0)) {
+                return cols;
+              }
+
+              const lines: Array<{ xs: number[]; intervals: Array<[number, number]> }> = [];
+              (group.edges || []).forEach((edge: any) => {
+                const isVerticalRule =
+                  isVisibleVector(edge) && !edge['_isFakeLine'] && edge.width < lineMaxWidth && edge.height > lineMaxWidth;
+                const from = Math.max(edge.y, bottom);
+                const to = Math.min(edge.y + edge.height, top);
+                if (!isVerticalRule || !(to > from)) {
+                  return;
+                }
+                const x = edge.x + edge.width / 2;
+                let line = lines.find(candidate => Math.abs(candidate.xs[0] - x) <= 1.5);
+                if (!line) {
+                  line = { xs: [], intervals: [] };
+                  lines.push(line);
+                }
+                line.xs.push(x);
+                line.intervals.push([from, to]);
+              });
+
+              const missing = lines
+                .filter(line => getCoveredLength(line.intervals) >= height * 0.85)
+                .map(line => line.xs.reduce((sum, x) => sum + x, 0) / line.xs.length)
+                .filter(x => !cols.some(col => Math.abs(col - x) <= 2));
+
+              return missing.length ? [...cols, ...missing].sort((a, b) => a - b) : cols;
+            }
+
+            /**
+ * A page section with several ruled frames (tables stacked on one page). When a vertical rule runs
+ * through the whole height of EVERY frame, each frame is one connected grid and therefore one table:
+ * the row-by-row splitting (rows with a single text block, header tops) would only cut it apart.
+ * Text around the frames (titles, notes, page numbers) is not part of any table.
+ */
+            function getChainedFrameRanges(group: any, groupRows: number[]): number[][] | null {
+              const axisTolerance = 1.5;
+              const minCoverage = 0.95;
+              if (provenFrames.length < 2 || groupRows.length < 3) {
+                return null;
+              }
+
+              const groupTop = groupRows[0];
+              const groupBottom = groupRows[groupRows.length - 1];
+              const frames = provenFrames
+                .filter(
+                  frame =>
+                    frame.top <= groupTop + axisTolerance &&
+                    frame.bottom >= groupBottom - axisTolerance &&
+                    (!group.x || (frame.right >= group.x[0] && frame.left <= group.x[1])),
+                )
+                .sort((first, second) => second.top - first.top);
+              if (frames.length < 2) {
+                return null;
+              }
+
+              const verticalRules = (group.edges || [])
+                .filter(
+                  (edge: any) =>
+                    isVisibleVector(edge) &&
+                    !edge['_isFakeLine'] &&
+                    edge.width < lineMaxWidth &&
+                    edge.height > lineMaxWidth,
+                )
+                .map((edge: any) => ({ x: edge.x + edge.width / 2, from: edge.y, to: edge.y + edge.height }));
+
+              const isOneGrid = (frame: RuleFrame): boolean => {
+                const frameHeight = frame.top - frame.bottom;
+                const lines: Array<{ x: number; intervals: Array<[number, number]> }> = [];
+
+                verticalRules.forEach((rule: any) => {
+                  const from = Math.max(rule.from, frame.bottom);
+                  const to = Math.min(rule.to, frame.top);
+                  const isInsideFrame = rule.x >= frame.left - axisTolerance && rule.x <= frame.right + axisTolerance;
+                  if (!(to > from) || !isInsideFrame) {
+                    return;
+                  }
+                  let line = lines.find(candidate => Math.abs(candidate.x - rule.x) <= axisTolerance);
+                  if (!line) {
+                    line = { x: rule.x, intervals: [] };
+                    lines.push(line);
+                  }
+                  line.intervals.push([from, to]);
+                });
+
+                return lines.some(line => getCoveredLength(line.intervals) >= frameHeight * minCoverage);
+              };
+
+              if (!frames.every(isOneGrid)) {
+                return null;
+              }
+
+              // The override drops everything outside the frames, so it is safe only when nothing outside them
+              // looks like a table: neither a ruled structure nor tabular text.
+              const isSpanInsideFrames = (bottom: number, top: number): boolean =>
+                frames.some(frame => bottom >= frame.bottom - axisTolerance && top <= frame.top + axisTolerance);
+
+              const outsideRules = (group.edges || []).filter((edge: any) => {
+                if (!isVisibleVector(edge) || edge['_isFakeLine']) {
+                  return false;
+                }
+                const isHorizontal = edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+                const isVertical = edge.width < lineMaxWidth && edge.height > lineMaxWidth;
+                return (isHorizontal || isVertical) && !isSpanInsideFrames(edge.y, edge.y + edge.height);
+              });
+
+              const outsideVerticalCount = outsideRules.filter((edge: any) => edge.width < lineMaxWidth).length;
+              const outsideHorizontalAxes = outsideRules
+                .filter((edge: any) => edge.height < lineMaxWidth)
+                .map((edge: any) => edge.y + edge.height / 2)
+                .sort((a: number, b: number) => a - b)
+                .filter((axis: number, index: number, axes: number[]) => index === 0 || axis - axes[index - 1] > axisTolerance);
+
+              const outsideLines: Array<{ baseline: number; blocks: number }> = [];
+              (group.coordinates || []).forEach((block: any) => {
+                const isText = typeof block?.str === 'string' && block.str.trim() && Number.isFinite(block.y);
+                const isOutside = isText && !frames.some(frame => block.y >= frame.bottom - axisTolerance && block.y <= frame.top + axisTolerance);
+                if (!isOutside) {
+                  return;
+                }
+                const line = outsideLines.find(item => Math.abs(item.baseline - block.y) <= Math.max(1, (block.height || 0) * 0.5));
+                if (line) {
+                  line.blocks++;
+                } else {
+                  outsideLines.push({ baseline: block.y, blocks: 1 });
+                }
+              });
+
+              const hasRuledStructureOutside = outsideVerticalCount > 0 || outsideHorizontalAxes.length >= 2;
+              const hasTabularTextOutside =
+                outsideLines.some(line => line.blocks >= 3) || outsideLines.filter(line => line.blocks >= 2).length >= 3;
+
+              if (hasRuledStructureOutside || hasTabularTextOutside) {
+                DEBUG_LOG &&
+                  console.error('[CHAINED FRAMES SKIPPED]', {
+                    ruledStructureOutside: hasRuledStructureOutside,
+                    tabularTextOutside: hasTabularTextOutside,
+                    frames: frames.map(frame => [+frame.top.toFixed(2), +frame.bottom.toFixed(2)]),
+                  });
+                return null;
+              }
+
+              const isRealHorizontal = (edge: any): boolean =>
+                isVisibleVector(edge) &&
+                !edge['_isFakeLine'] &&
+                edge.height < lineMaxWidth &&
+                edge.width > lineMaxWidth;
+
+              // The boundary rows of a frame are the positions of its own rules. They must not be taken from the
+              // group's rows: the empty gap between two frames collapses the rows on both sides of it into one.
+              const getRuleRow = (center: number): number => {
+                const ys = (group.edges || [])
+                  .filter((edge: any) => isRealHorizontal(edge) && Math.abs(edge.y + edge.height / 2 - center) <= axisTolerance)
+                  .map((edge: any) => edge.y);
+                return ys.length ? ys.reduce((sum: number, y: number) => sum + y, 0) / ys.length : center;
+              };
+
+              const ranges = frames.map(frame => {
+                const top = getRuleRow(frame.top);
+                const bottom = getRuleRow(frame.bottom);
+                const innerRows = groupRows.filter(row => row < top - axisTolerance && row > bottom + axisTolerance);
+                return [top, ...innerRows, bottom];
+              });
+              return ranges.every(range => range.length > 2) ? ranges : null;
+            }
+
+            function collectFrameItems(frame: RuleFrame, pageGroup: any): FrameItems {
+              const pad = PANEL_AXIS_TOLERANCE;
+              const overlapsFrameX = (from: number, to: number): boolean =>
+                to >= frame.left - pad && from <= frame.right + pad;
+              const isInsideFrameY = (item: any): boolean =>
+                item.y >= frame.bottom - pad && item.y + item.height <= frame.top + pad;
+
+              return {
+                edges: (pageGroup.edges || []).filter(
+                  (edge: any) => isInsideFrameY(edge) && overlapsFrameX(edge.x, edge.x + edge.width),
+                ),
+                rectangles: (pageGroup.rectangles || []).filter(
+                  (rect: any) => isInsideFrameY(rect) && overlapsFrameX(rect.x, rect.x + rect.width),
+                ),
+                coordinates: (pageGroup.coordinates || []).filter((block: any) => {
+                  const [bottom, top] = getBlockVerticalExtent(block);
+                  const centerY = (bottom + top) / 2;
+                  const centerX = block.x + block.width / 2;
+                  return centerY >= frame.bottom && centerY <= frame.top && overlapsFrameX(centerX, centerX);
+                }),
+              };
+            }
+
+            /**
+             * A frame (a band enclosed by two long rules) is a "panel band" when a full-height vertical rule
+             * divides it into panels that repeat a header title on their top text line. Such a band holds
+             * several side-by-side tables. Returns the x-range of every table, or null if the frame is one table.
+             */
+            function detectPanelTables(frame: RuleFrame, items: FrameItems): PanelTable[] | null {
+              const bandHeight = frame.top - frame.bottom;
+              if (!(bandHeight > 0)) {
+                return null;
+              }
+
+              const isRealRule = (edge: any): boolean => isVisibleVector(edge) && !edge['_isFakeLine'];
+              const isHorizontalRule = (edge: any): boolean =>
+                isRealRule(edge) && edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+              const isVerticalRule = (edge: any): boolean =>
+                isRealRule(edge) && edge.width < lineMaxWidth && edge.height > lineMaxWidth;
+              const boundaryMargin = Math.max(PANEL_AXIS_TOLERANCE, lineMaxWidth * 0.5);
+
+              // 1. Dividers: real vertical rules spanning (almost) the whole band, strictly inside it.
+              const dividerXs = items.edges
+                .filter(isVerticalRule)
+                .filter((edge: any) => {
+                  const x = edge.x + edge.width / 2;
+                  const overlap = Math.min(edge.y + edge.height, frame.top) - Math.max(edge.y, frame.bottom);
+                  return (
+                    overlap >= bandHeight * PANEL_MIN_DIVIDER_COVERAGE &&
+                    x > frame.left + boundaryMargin &&
+                    x < frame.right - boundaryMargin
+                  );
+                })
+                .map((edge: any) => edge.x + edge.width / 2)
+                .sort((a: number, b: number) => a - b);
+
+              const clusters: number[][] = [];
+              dividerXs.forEach((x: number) => {
+                const last = clusters[clusters.length - 1];
+                if (last && x - last[last.length - 1] <= PANEL_AXIS_TOLERANCE) {
+                  last.push(x);
+                } else {
+                  clusters.push([x]);
+                }
+              });
+              const dividers = clusters.map(cluster => cluster.reduce((sum, x) => sum + x, 0) / cluster.length);
+              if (!dividers.length) {
+                return null;
+              }
+
+              // 2. A row rule that crosses a divider makes the band a grid: the divider is a column border.
+              const isGrid = items.edges.some((edge: any) => {
+                if (!isHorizontalRule(edge)) {
+                  return false;
+                }
+                const y = edge.y + edge.height / 2;
+                const isFrameBoundary =
+                  Math.abs(y - frame.top) <= boundaryMargin || Math.abs(y - frame.bottom) <= boundaryMargin;
+                if (isFrameBoundary) {
+                  return false;
+                }
+                return dividers.some(
+                  x => edge.x <= x - PANEL_AXIS_TOLERANCE && edge.x + edge.width >= x + PANEL_AXIS_TOLERANCE,
+                );
+              });
+              if (isGrid) {
+                return null;
+              }
+
+              // 3. Distribute text blocks between panels and read the title of the top text line of each panel.
+              const blocks = items.coordinates.filter(
+                (block: any) =>
+                  typeof block?.str === 'string' &&
+                  block.str.trim() &&
+                  [block.x, block.y, block.width, block.height].every(Number.isFinite),
+              );
+              if (blocks.length < PANEL_MIN_TITLES_PER_TABLE * 2) {
+                return null;
+              }
+
+              const lineTolerance = Math.max(1, (+findMod(blocks.map((block: any) => block.height)) || 0) * 0.5);
+              const topEdge = (block: any): number => getBlockVerticalExtent(block)[1];
+
+              const panels: any[][] = Array.from({ length: dividers.length + 1 }, () => []);
+              blocks.forEach((block: any) => {
+                const centerX = block.x + block.width / 2;
+                let index = 0;
+                while (index < dividers.length && centerX > dividers[index]) {
+                  index++;
+                }
+                panels[index].push(block);
+              });
+
+              // Titles without letters (numbers, dashes) are data, not evidence of a header.
+              const normalizeTitle = (text: string): string => {
+                const title = text.replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+                return /\p{L}/u.test(title) ? title : '';
+              };
+
+              const getHeaderTitles = (panelBlocks: any[]): Set<string> => {
+                const titles = new Set<string>();
+                if (!panelBlocks.length) {
+                  return titles;
+                }
+                const panelTop = Math.max(...panelBlocks.map(topEdge));
+                panelBlocks
+                  .filter(block => topEdge(block) >= panelTop - lineTolerance)
+                  .forEach(block => {
+                    const title = normalizeTitle(String(block.str).split('\n')[0]);
+                    if (title) {
+                      titles.add(title);
+                    }
+                  });
+                return titles;
+              };
+
+              // 4. A panel that repeats a title of the table collected so far starts a new table.
+              const spans: Array<{ first: number; last: number; titles: Set<string> }> = [];
+              panels.map(getHeaderTitles).forEach((titles, index) => {
+                const current = spans[spans.length - 1];
+                const repeatsTitle = !!current && [...titles].some(title => current.titles.has(title));
+                if (!current || repeatsTitle) {
+                  spans.push({ first: index, last: index, titles: new Set(titles) });
+                } else {
+                  current.last = index;
+                  titles.forEach(title => current.titles.add(title));
+                }
+              });
+
+              if (spans.length < 2 || spans.some(span => span.titles.size < PANEL_MIN_TITLES_PER_TABLE)) {
+                return null;
+              }
+
+              return spans.map(span => ({
+                left: span.first === 0 ? -Infinity : dividers[span.first - 1],
+                right: span.last === dividers.length ? Infinity : dividers[span.last],
+              }));
+            }
+
+            /**
+ * The header line is what proved the split, so the first text line of a panel table is its header.
+ * The regular detection is kept only when it already includes that line (e.g. a multi-row header);
+ * otherwise it has picked some other row (typically the last one, which has a rule right below).
+ */
+            function ensureTopLineHeaderRows(group: any): any {
+              const rows = [...(group.rows || [])].sort((a: number, b: number) => b - a);
+
+              for (let index = 0; index < rows.length - 1; index++) {
+                const top = rows[index];
+                const bottom = rows[index + 1];
+                const lineBlocks = (group.coordinates || []).filter((block: any) => {
+                  if (!block?.str?.trim()) {
+                    return false;
+                  }
+                  const [blockBottom, blockTop] = getBlockVerticalExtent(block);
+                  const centerY = (blockBottom + blockTop) / 2;
+                  return centerY <= top && centerY > bottom;
+                });
+                if (!lineBlocks.length) {
+                  continue;
+                }
+
+                const includesTopLine = Object.keys(group.headerRows || {}).some(key => key.startsWith(`${top}-`));
+                if (!includesTopLine) {
+                  group.headerRows = { [`${top}-${bottom}`]: lineBlocks };
+                }
+                break;
+              }
+              return group;
+            }
+
+            function createPanelTableGroups(tables: PanelTable[], items: FrameItems): any[] {
+              const isHorizontalRule = (edge: any): boolean =>
+                edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+              const centerX = (item: any): number => item.x + (item.width || 0) / 2;
+
+              return tables.flatMap(({ left, right }) => {
+                const edges = items.edges.flatMap((edge: any) => {
+                  if (!isHorizontalRule(edge)) {
+                    const x = centerX(edge);
+                    return x >= left - PANEL_AXIS_TOLERANCE && x <= right + PANEL_AXIS_TOLERANCE ? [edge] : [];
+                  }
+                  // A rule shared by several panels is clipped to the panel it is drawn for.
+                  const from = Math.max(edge.x, left);
+                  const to = Math.min(edge.x + edge.width, right);
+                  if (!(to > from)) {
+                    return [];
+                  }
+                  return from === edge.x && to === edge.x + edge.width ? [edge] : [{ ...edge, x: from, width: to - from }];
+                });
+                const rectangles = items.rectangles.filter((rect: any) => centerX(rect) >= left && centerX(rect) < right);
+                const coordinates = splitStackedBlocks(
+                  items.coordinates.filter((block: any) => centerX(block) >= left && centerX(block) < right),
+                );
+
+                // The outer borders of the table are the ends of its (clipped) frame rules.
+                const rules = edges.filter((edge: any) => isHorizontalRule(edge) && isVisibleVector(edge) && !edge['_isFakeLine']);
+                const assuredCols = inferTextColumnBorders(
+                  coordinates,
+                  rules.length ? Math.min(...rules.map((edge: any) => edge.x)) : NaN,
+                  rules.length ? Math.max(...rules.map((edge: any) => edge.x + edge.width)) : NaN,
+                );
+
+                return createGroup({
+                  edges,
+                  rectangles,
+                  coordinates,
+                  tolerance: Infinity,
+                  assuredCols: assuredCols || undefined,
+                })
+                  .map(ensureTopLineHeaderRows)
+                  .map(group => Object.assign(group, { isPanelTable: true }));
+              });
+            }
+
+            type BlockLine = {
+              str: string;
+              chars: any[];
+              baseline: number;
+              left: number;
+              right: number;
+            };
+
+            /**
+             * Vertical extent [bottom, top] of a text block, taken from the baselines of its glyphs.
+             * The block's own `y` is the baseline of the LAST merged text item: the bottom line when the
+             * stack was merged downwards, but the top line when an item was merged on top of it.
+             * So `y + height` is not a reliable edge for multi-line blocks.
+             */
+            function getBlockVerticalExtent(block: any): [number, number] {
+              const baselines: number[] = (Array.isArray(block?.chars) ? block.chars : [])
+                .filter(
+                  (glyph: any) =>
+                    glyph &&
+                    typeof glyph === 'object' &&
+                    typeof glyph.unicode === 'string' &&
+                    glyph.unicode.trim() &&
+                    Number.isFinite(glyph.y),
+                )
+                .map((glyph: any) => glyph.y);
+
+              if (!baselines.length) {
+                return [block.y, block.y + block.height];
+              }
+
+              const bottom = Math.min(...baselines);
+              const top = Math.max(...baselines);
+              return [bottom, top + Math.max(block.height - (top - bottom), 1)];
+            }
+
+            function getBlockLines(block: any): BlockLine[] {
+              const segments: any[][] = [[]];
+              (Array.isArray(block?.chars) ? block.chars : []).forEach((glyph: any) => {
+                if (glyph && typeof glyph === 'object' && glyph.isLineBreak) {
+                  segments.push([]);
+                } else {
+                  segments[segments.length - 1].push(glyph);
+                }
+              });
+
+              const lines: BlockLine[] = [];
+              segments.forEach(segment => {
+                const visible = segment.filter(
+                  glyph =>
+                    glyph &&
+                    typeof glyph === 'object' &&
+                    typeof glyph.unicode === 'string' &&
+                    glyph.unicode.trim() &&
+                    [glyph.x, glyph.y, glyph.charWidth].every(Number.isFinite),
+                );
+                if (!visible.length) {
+                  return;
+                }
+                lines.push({
+                  str: segment
+                    .map(glyph => (glyph && typeof glyph === 'object' ? glyph.unicode || '' : ''))
+                    .join('')
+                    .trim(),
+                  chars: segment,
+                  baseline: visible[0].y,
+                  left: Math.min(...visible.map(glyph => glyph.x)),
+                  right: Math.max(...visible.map(glyph => glyph.x + glyph.charWidth)),
+                });
+              });
+              return lines;
+            }
+
+            /**
+             * The extractor glues the text of one column into a multi-line block when its items follow each
+             * other in the content stream. In a table without row rules such a block must be broken back into
+             * lines. A block is split only when the baseline of EVERY line is shared with another block of the
+             * table: that is what makes the lines table rows, unlike wrapped text inside one cell.
+             */
+            function splitStackedBlocks(blocks: any[]): any[] {
+              const entries = blocks.map(block => ({ block, lines: getBlockLines(block) }));
+              const typicalHeight = +findMod(blocks.map(block => block.height)) || 0;
+              const baselineTolerance = Math.max(0.5, typicalHeight * 0.25);
+
+              const isRowAligned = (entry: { block: any; lines: BlockLine[] }, baseline: number): boolean =>
+                entries.some(
+                  other =>
+                    other !== entry &&
+                    other.lines.some(line => Math.abs(line.baseline - baseline) <= baselineTolerance),
+                );
+
+              return entries.flatMap(entry => {
+                const { block, lines } = entry;
+                if (lines.length < 2 || !lines.every(line => isRowAligned(entry, line.baseline))) {
+                  return [block];
+                }
+
+                const baselines = lines.map(line => line.baseline);
+                const lineHeight = Math.max(block.height - (Math.max(...baselines) - Math.min(...baselines)), 1);
+
+                return lines.map((line, lineIndex) => ({
+                  ...block,
+                  // The first line keeps the original index, so the page-level block stays "claimed".
+                  index: lineIndex === 0 ? block.index : block.index + lineIndex / 1000,
+                  str: line.str,
+                  templateStr: line.str,
+                  chars: line.chars,
+                  x: line.left,
+                  y: line.baseline,
+                  width: line.right - line.left,
+                  height: lineHeight,
+                  transform: [lineHeight, 0, 0, lineHeight, line.left, line.baseline],
+                }));
+              });
+            }
+
+            /**
+             * Replaces a group that contains a panel band by one group per ruled frame:
+             * panel bands become independent tables, other frames go through the regular splitting.
+             * Content outside of the frames is not part of any ruled table.
+             */
+            function carveGroupByPanelBands(group: any): { frameGroups: any[]; panelGroups: any[] } | null {
+              if (!provenFrames.length || !group?.rows?.length || !group?.x) {
+                return null;
+              }
+
+              const pageGroup = pageGroups[0];
+              const groupTop = Math.max(...group.rows);
+              const groupBottom = Math.min(...group.rows);
+
+              const entries = provenFrames
+                .filter(
+                  frame =>
+                    frame.top <= groupTop + PANEL_AXIS_TOLERANCE &&
+                    frame.bottom >= groupBottom - PANEL_AXIS_TOLERANCE &&
+                    frame.right >= group.x[0] &&
+                    frame.left <= group.x[1],
+                )
+                .map(frame => {
+                  const items = collectFrameItems(frame, pageGroup);
+                  return { frame, items, panelTables: detectPanelTables(frame, items) };
+                });
+
+              if (!entries.some(entry => entry.panelTables)) {
+                return null;
+              }
+
+              const frameGroups: any[] = [];
+              const panelGroups: any[] = [];
+              entries.forEach(({ frame, items, panelTables }) => {
+                if (panelTables) {
+                  DEBUG_LOG &&
+                    console.error('[PANEL SPLIT]', {
+                      frame: [+frame.top.toFixed(2), +frame.bottom.toFixed(2)],
+                      tables: panelTables.map(table => [table.left, table.right].map(x => (Number.isFinite(x) ? +x.toFixed(2) : x))),
+                    });
+                  panelGroups.push(...createPanelTableGroups(panelTables, items));
+                } else {
+                  frameGroups.push(...createGroup({ ...items, tolerance }));
+                }
+              });
+
+              return { frameGroups, panelGroups };
+            }
 
             /**
   * Tables without visible borders (no lines or fills).
@@ -10931,6 +11848,59 @@ export function init({
               return recovered;
             }
 
+            function getBlockHorizontalExtent(block: any): { left: number; right: number } {
+              const glyphs = (Array.isArray(block?.chars) ? block.chars : []).filter(
+                (glyph: any) =>
+                  glyph &&
+                  typeof glyph === 'object' &&
+                  typeof glyph.unicode === 'string' &&
+                  glyph.unicode.trim() &&
+                  [glyph.x, glyph.charWidth].every(Number.isFinite),
+              );
+              if (!glyphs.length) {
+                return { left: block.x, right: block.x + block.width };
+              }
+              return {
+                left: Math.min(...glyphs.map((glyph: any) => glyph.x)),
+                right: Math.max(...glyphs.map((glyph: any) => glyph.x + glyph.charWidth)),
+              };
+            }
+
+            /**
+             * Column borders of a text-aligned table: blocks whose x-extents overlap belong to one column,
+             * so the result does not depend on the alignment (left, right, centre) of the cells.
+             * Inner borders lie in the middle of the gaps between such columns.
+             * Returns null when the text does not form at least two columns.
+             */
+            function inferTextColumnBorders(blocks: any[], outerLeft: number, outerRight: number): number[] | null {
+              const extents = blocks
+                .filter(block => block?.str?.trim())
+                .map(getBlockHorizontalExtent)
+                .filter(extent => Number.isFinite(extent.left) && Number.isFinite(extent.right))
+                .sort((first, second) => first.left - second.left);
+
+              const columns: Array<{ left: number; right: number }> = [];
+              extents.forEach(extent => {
+                const last = columns[columns.length - 1];
+                if (last && extent.left <= last.right) {
+                  last.right = Math.max(last.right, extent.right);
+                } else {
+                  columns.push({ ...extent });
+                }
+              });
+
+              if (columns.length < 2 || !Number.isFinite(outerLeft) || !Number.isFinite(outerRight)) {
+                return null;
+              }
+
+              const borders = [outerLeft];
+              for (let index = 1; index < columns.length; index++) {
+                borders.push((columns[index - 1].right + columns[index].left) / 2);
+              }
+              borders.push(outerRight);
+              return borders;
+            }
+
             function createGroup(options) {
               let { edges, rectangles, coordinates, tolerance, assuredRows, assuredCols } = options;
               let groups = [];
@@ -11111,6 +12081,7 @@ export function init({
                 });
                 alias['cols'] = handledCols.alias;
                 group['cols'] = handledCols.gridItems;
+                group['cols'] = restoreFullHeightRuleColumns(group['cols'], group);
 
                 // The width of a ruled table is defined by its rules: column borders outside them
                 // (decorations, pictures, backdrops) are not columns of the table
@@ -12482,6 +13453,67 @@ export function init({
                 return intersectingGridItems.length > 3 ? { textBlock, headerBlock } : null;
               })
               .filter(Boolean) as Array<{ textBlock: any; headerBlock: boolean }>;
+
+            // Текст тела таблицы по колонкам. Нужен, чтобы отличить отдельные строки
+            // от одной многострочной ячейки, у которой нет линий между строками.
+            const bodyTextBlocks = coordinates.filter(
+              (block: any) =>
+                block?.str?.trim() &&
+                !isHeader(block) &&
+                [block.x, block.y, block.width, block.height].every(Number.isFinite)
+            );
+
+            const textBlocksByColumn = Array.from(
+              { length: cols.length - 1 },
+              (_, columnIndex) =>
+                bodyTextBlocks.filter(
+                  (block: any) =>
+                    block.x < cols[columnIndex + 1] - 0.5 &&
+                    block.x + block.width > cols[columnIndex] + 0.5
+                )
+            );
+
+            const CROSSING_MARGIN = Math.max(lineMaxWidth * 0.3, 1);
+            let keptBetweenOwnTexts = 0;
+
+            /**
+             * Граница строк лежит между двумя отдельными текстами одной колонки:
+             * над ней есть свой текст (в строке выше) и под ней есть свой текст
+             * (в строке ниже). Две разные ячейки с текстом склеить нельзя.
+             *
+             * Если какой-то блок проходит через границу (склеенный через \n текст),
+             * это одна многострочная ячейка, и правило не применяется.
+             */
+            const separatesOwnTexts = (rowIndex: number, columnIndex: number): boolean => {
+              if (rowIndex <= 0 || rowIndex >= rows.length - 1) {
+                return false;
+              }
+
+              const boundary = rows[rowIndex];
+              const lowerBoundary = rows[rowIndex - 1];
+              const upperBoundary = rows[rowIndex + 1];
+
+              let hasTextAbove = false;
+              let hasTextBelow = false;
+
+              for (const block of textBlocksByColumn[columnIndex]) {
+                const bottom = block.y;
+                const top = block.y + block.height;
+
+                if (bottom < boundary - CROSSING_MARGIN && top > boundary + CROSSING_MARGIN) {
+                  return false;
+                }
+
+                if (bottom >= boundary - CROSSING_MARGIN && bottom < upperBoundary) {
+                  hasTextAbove = true;
+                } else if (bottom < boundary - CROSSING_MARGIN && bottom > lowerBoundary) {
+                  hasTextBelow = true;
+                }
+              }
+
+              return hasTextAbove && hasTextBelow;
+            };
+
             let horizontalEdges = [];
             for (let i = 0; i < rows.length; i++) {
               for (let j = 0; j < cols.length - 1; j++) {
@@ -12524,7 +13556,16 @@ export function init({
                   isLeaderBoundary ||
                   isEdgeBackedByRealLine(edge, relatedAssuredEdge, true);
 
-                if (!isProtectedEdge) {
+                const separatesTexts =
+                  !isProtectedEdge &&
+                  horizontalBlockers.length > 0 &&
+                  separatesOwnTexts(i, j);
+
+                if (separatesTexts) {
+                  keptBetweenOwnTexts++;
+                }
+
+                if (!isProtectedEdge && !separatesTexts) {
                   for (const { textBlock, headerBlock } of horizontalBlockers) {
                     // A header cell can span several header rows. It says nothing about the borders of the body rows below it.
                     if (headerBlock && !(edge.y <= headerBandTop + lineMaxWidth && edge.y >= headerBandBottom - lineMaxWidth)) {
@@ -12553,6 +13594,11 @@ export function init({
             }
 
             let edges = [...verticalEdges, ...horizontalEdges];
+
+            DEBUG_LOG &&
+              keptBetweenOwnTexts > 0 &&
+              console.error('[H EDGES KEPT BETWEEN OWN TEXTS]', keptBetweenOwnTexts);
+
             return edges;
           }
 
@@ -12687,7 +13733,7 @@ export function init({
             const visibleEdges = [...(edges || []), ...(rectanglesEdges || [])].filter(item => isVisibleVector(item));
             const itemsIndex = createRangeIndex(tableContentItems, getYRange);
             const edgesIndex = createRangeIndex(visibleEdges, getYRange);
-
+            const watermarkReasons = new Map<number, any>();
             for (let mainIndex = 0; mainIndex < tableContentItems.length; mainIndex++) {
               const item = tableContentItems[mainIndex];
               const itemBox = getObj(item);
@@ -12764,6 +13810,10 @@ export function init({
                 !isOverlayOnSameTextLine(item, intersectionsIndexes.map(index => tableContentItems[index]))
               ) {
                 if (!watermarksIndexes.includes(mainIndex)) {
+                  watermarkReasons.set(mainIndex, {
+                    reason: 'overlaps neighbours',
+                    neighbours: intersectionsIndexes.map((index: number) => tableContentItems[index].str),
+                  });
                   watermarksIndexes.push(mainIndex);
                 }
               }
@@ -12808,6 +13858,7 @@ export function init({
                 }
 
                 if (!watermarksIndexes.includes(mainIndex)) {
+                  watermarkReasons.set(mainIndex, { reason: 'empty item on a line, or a lone space' });
                   watermarksIndexes.push(mainIndex);
                 }
               }
@@ -12822,6 +13873,19 @@ export function init({
             //       image: tableContentItems[other]?.imageName,
             //     })),
             // })));
+            if (DEBUG_LOG) {
+              watermarksIndexes.forEach((index: number) => {
+                const removed = tableContentItems[index];
+
+                console.error('[WATERMARK REMOVED]', {
+                  str: removed?.str,
+                  x: removed?.transform?.[4],
+                  y: removed?.transform?.[5],
+                  width: removed?.width,
+                  ...(watermarkReasons.get(index) || { reason: 'marked earlier' }),
+                });
+              });
+            }
             removeByIndexes(tableContentItems, watermarksIndexes);
           })();
 
@@ -12836,11 +13900,11 @@ export function init({
               return prev
           },[])
           */
-
+          traceText('D: after watermark');
 
           //Extracting text coordinates
           tableContentItems = removeOverlaidDuplicateItems(tableContentItems);
-
+          traceText('E: after removeOverlaid');
           let coordinates = extractCoordinates(tableContentItems);
 
           // Nested decoration rectangles: fully contained in another visible rectangle
@@ -14179,6 +15243,293 @@ export function init({
               }
             }
 
+            /**
+ * Склейка по цвету: серия одноцветных ячеек одной колонки, нарисованных
+ * отдельными прямоугольниками (по одному на строку), - это одна объединённая
+ * ячейка, если в ней одна подпись, стоящая посередине области.
+ *
+ * Условия:
+ *  - не меньше MIN_RUN_ROWS строк подряд с одной и той же заливкой;
+ *  - между строками нет настоящей (не поддельной) горизонтальной линии;
+ *  - в серии ровно один текстовый блок (в одной строке);
+ *  - подпись по вертикали в центре области.
+ */
+            function inferMergesFromAdjacentFills(options: {
+              tableGroup: any;
+              pageGroup: any;
+              verticles: any[];
+              horizons: any[];
+              merges: Record<string, any>;
+              mergeAlias: Record<string, string>;
+              lineMaxWidth: number;
+            }): void {
+              const { tableGroup, pageGroup, verticles, horizons, merges, mergeAlias, lineMaxWidth } = options;
+
+              const MIN_RUN_ROWS = 3;
+
+              const rowsCount = horizons.length - 1;
+              const colsCount = verticles.length - 1;
+
+              if (!tableGroup || rowsCount < MIN_RUN_ROWS || colsCount < 1) {
+                return;
+              }
+
+              const borderSize = tableGroup.borderSize || 0.57;
+              const tolerance = Math.max(1, borderSize * 3);
+
+              const fillRectangles = uniqueArr(
+                [...(tableGroup.rectangles || []), ...(pageGroup?.rectangles || [])].filter(
+                  (rect: any) =>
+                    rect?.fillColor &&
+                    isVisibleVector(rect) &&
+                    Number(rect.width) > 0 &&
+                    Number(rect.height) > 0
+                ),
+                ['x', 'y', 'width', 'height']
+              );
+
+              if (!fillRectangles.length) {
+                return;
+              }
+
+              const findGridIndex = (grid: any[], value: number, axis: 'x' | 'y'): number => {
+                let result = -1;
+                let minDistance = Infinity;
+
+                for (let index = 0; index < grid.length; index++) {
+                  const gridValue = Number(axis === 'x' ? grid[index]?.x : grid[index]?.y);
+
+                  if (!Number.isFinite(gridValue)) {
+                    continue;
+                  }
+
+                  const distance = Math.abs(gridValue - value);
+
+                  if (distance < minDistance) {
+                    minDistance = distance;
+                    result = index;
+                  }
+                }
+
+                return minDistance <= tolerance ? result : -1;
+              };
+
+              // заливка ячеек, нарисованных ровно одним прямоугольником на одну ячейку
+              const cellFill: Array<Array<string | null>> = Array.from(
+                { length: rowsCount },
+                () => Array(colsCount).fill(null)
+              );
+
+              fillRectangles.forEach((rect: any) => {
+                const x1 = Math.min(rect.x, rect.x + rect.width);
+                const x2 = Math.max(rect.x, rect.x + rect.width);
+                const y1 = Math.min(rect.y, rect.y + rect.height);
+                const y2 = Math.max(rect.y, rect.y + rect.height);
+
+                const colA = findGridIndex(verticles, x1, 'x');
+                const colB = findGridIndex(verticles, x2, 'x');
+                const rowA = findGridIndex(horizons, y1, 'y');
+                const rowB = findGridIndex(horizons, y2, 'y');
+
+                if ([colA, colB, rowA, rowB].some((index) => index < 0)) {
+                  return;
+                }
+
+                const colStart = Math.min(colA, colB);
+                const colEnd = Math.max(colA, colB);
+                const rowStart = Math.min(rowA, rowB);
+                const rowEnd = Math.max(rowA, rowB);
+
+                if (rowEnd - rowStart === 1 && colEnd - colStart === 1) {
+                  cellFill[rowStart][colStart] = rect.fillColor;
+                }
+              });
+
+              const realHorizontalEdges = uniqueArr(
+                [...(tableGroup.edges || []), ...(pageGroup?.edges || [])].filter(
+                  (edge: any) =>
+                    edge &&
+                    isVisibleVector(edge) &&
+                    !edge._isFakeLine &&
+                    edge.height < lineMaxWidth &&
+                    edge.width > lineMaxWidth
+                ),
+                ['x', 'y', 'width', 'height']
+              );
+
+              const hasRealLineAt = (y: number, x1: number, x2: number): boolean => {
+                const requiredOverlap = Math.max(lineMaxWidth, (x2 - x1) * 0.5);
+
+                return realHorizontalEdges.some((edge: any) => {
+                  if (Math.abs(edge.y + edge.height / 2 - y) > tolerance) {
+                    return false;
+                  }
+
+                  const overlap = Math.max(
+                    0,
+                    Math.min(edge.x + edge.width, x2) - Math.max(edge.x, x1)
+                  );
+
+                  return overlap >= requiredOverlap;
+                });
+              };
+
+              const textBlocks = (tableGroup.coordinates || []).filter(
+                (block: any) =>
+                  block?.str?.trim() &&
+                  [block.x, block.y, block.width, block.height].every(Number.isFinite)
+              );
+
+              const getBlockCell = (block: any): { row: number; col: number } | null => {
+                const centerX = block.x + block.width / 2;
+                const centerY = block.y + block.height / 2;
+
+                let row = -1;
+                let col = -1;
+
+                for (let index = 0; index < rowsCount; index++) {
+                  if (centerY <= horizons[index].y && centerY > horizons[index + 1].y) {
+                    row = index;
+                    break;
+                  }
+                }
+
+                for (let index = 0; index < colsCount; index++) {
+                  if (centerX >= verticles[index].x && centerX < verticles[index + 1].x) {
+                    col = index;
+                    break;
+                  }
+                }
+
+                return row >= 0 && col >= 0 ? { row, col } : null;
+              };
+
+              const createMerge = (
+                rowStart: number,
+                rowEnd: number,
+                colStart: number,
+                colEnd: number
+              ): boolean => {
+                const rootKey = `${rowStart}-${colStart}`;
+
+                if (merges[rootKey] || mergeAlias[rootKey]) {
+                  return false;
+                }
+
+                const arr: string[] = [];
+
+                for (let row = rowStart; row < rowEnd; row++) {
+                  for (let col = colStart; col < colEnd; col++) {
+                    const key = `${row}-${col}`;
+
+                    if (mergeAlias[key] || (merges[key] && key !== rootKey)) {
+                      return false;
+                    }
+
+                    arr.push(key);
+                  }
+                }
+
+                const widthArr: string[] = [];
+                const heightArr: string[] = [];
+
+                for (let col = colStart; col < colEnd; col++) {
+                  widthArr.push(`${rowStart}-${col}`);
+                }
+
+                for (let row = rowStart; row < rowEnd; row++) {
+                  heightArr.push(`${row}-${colStart}`);
+                }
+
+                merges[rootKey] = {
+                  row: rowStart,
+                  col: colStart,
+                  arr,
+                  widthArr,
+                  heightArr,
+                  width: colEnd - colStart,
+                  height: rowEnd - rowStart,
+                };
+
+                arr.forEach((key) => {
+                  if (key !== rootKey) {
+                    mergeAlias[key] = rootKey;
+                  }
+                });
+
+                return true;
+              };
+
+              const isMerged = (key: string): boolean => !!mergeAlias[key] || !!merges[key];
+
+              const tryMerge = (col: number, first: number, last: number): void => {
+                const labels = textBlocks.filter((block: any) => {
+                  const cell = getBlockCell(block);
+
+                  return !!cell && cell.col === col && cell.row >= first && cell.row <= last;
+                });
+
+                if (labels.length !== 1) {
+                  return;
+                }
+
+                // подпись должна быть в центре цветной области
+                const runTop = horizons[first].y;
+                const runBottom = horizons[last + 1].y;
+                const runHeight = runTop - runBottom;
+                const rowHeight = runHeight / (last - first + 1);
+                const labelCenter = labels[0].y + labels[0].height / 2;
+                const runCenter = (runTop + runBottom) / 2;
+
+                if (Math.abs(labelCenter - runCenter) > Math.max(rowHeight * 0.75, runHeight * 0.15)) {
+                  return;
+                }
+
+                if (createMerge(first, last + 1, col, col + 1)) {
+                  DEBUG_LOG &&
+                    console.error('[FILL RUN MERGED]', {
+                      col,
+                      rows: last - first + 1,
+                      label: String(labels[0].str).trim(),
+                      fill: cellFill[first][col],
+                    });
+                }
+              };
+
+              for (let col = 0; col < colsCount; col++) {
+                let runStart = -1;
+
+                const closeRun = (runEnd: number): void => {
+                  if (runStart >= 0 && runEnd - runStart + 1 >= MIN_RUN_ROWS) {
+                    tryMerge(col, runStart, runEnd);
+                  }
+
+                  runStart = -1;
+                };
+
+                for (let row = 0; row < rowsCount; row++) {
+                  const fill = cellFill[row][col];
+                  const key = `${row}-${col}`;
+
+                  const continuesRun =
+                    runStart >= 0 &&
+                    !!fill &&
+                    fill === cellFill[row - 1][col] &&
+                    !isMerged(key) &&
+                    !hasRealLineAt(horizons[row].y, verticles[col].x, verticles[col + 1].x);
+
+                  if (continuesRun) {
+                    continue;
+                  }
+
+                  closeRun(row - 1);
+                  runStart = fill && !isMerged(key) ? row : -1;
+                }
+
+                closeRun(rowsCount - 1);
+              }
+            }
+
             function validateColumnMerges(options: {
               merges: Record<string, any>;
               mergeAlias: Record<string, string>;
@@ -14693,6 +16044,16 @@ export function init({
               lineMaxWidth,
             });
 
+            inferMergesFromAdjacentFills({
+              tableGroup,
+              pageGroup: pageGroups[0],
+              verticles,
+              horizons,
+              merges: matrixData.merges,
+              mergeAlias: matrixData.mergeAlias,
+              lineMaxWidth,
+            });
+
             inferHeaderRowSpans({
               tableGroup,
               verticles,
@@ -14902,18 +16263,23 @@ export function init({
 
                   // Looking for the row
                   let row = -1;
-
                   const lastRowIndex = horizons.length - 2;
                   const lastRowBottomTolerance = 0.5;
 
+                  // A baseline that lies on an inner row boundary does not say which row the line belongs to.
+                  // Text-only tables take their row borders from the edges of text boxes, and the bottom edge of
+                  // a text box is its baseline, so the glyph box is entirely above the boundary and its middle decides.
+                  const baselineBoundaryTolerance = 0.5;
+                  const textHeight = Math.abs(transform[3]) || item.height || 0;
+                  const isOnInnerRowBoundary =
+                    isHorizontal &&
+                    horizons.slice(1, -1).some((horizon: any) => Math.abs(horizon.y - y) <= baselineBoundaryTolerance);
+                  const rowProbeY = isOnInnerRowBoundary ? y + textHeight / 2 : y;
+
                   for (let i = 0; i < horizons.length - 1; i++) {
                     const bottomBoundary = horizons[i + 1].y;
-
-                    const lowerLimit = i === lastRowIndex
-                      ? bottomBoundary - lastRowBottomTolerance
-                      : bottomBoundary;
-
-                    if (y <= horizons[i].y && y > lowerLimit) {
+                    const lowerLimit = i === lastRowIndex ? bottomBoundary - lastRowBottomTolerance : bottomBoundary;
+                    if (rowProbeY <= horizons[i].y && rowProbeY > lowerLimit) {
                       row = i;
                       break;
                     }
@@ -15080,6 +16446,21 @@ export function init({
                 throw err;
               }
 
+              // Арабский и иврит лежат в PDF в визуальном порядке - приводим к логическому.
+              // Каждая визуальная строка ячейки (разделитель \n) обрабатывается отдельно.
+              table.array.forEach((row: any[]) => {
+                row.forEach((cell: any) => {
+                  if (!cell?.str || cell['sup']?.length) {
+                    return;
+                  }
+
+                  cell.str = cell.str
+                    .split('\n')
+                    .map((line: string) => bidiVisualToLogical(line))
+                    .join('\n');
+                });
+              });
+
               // A cell without its own fill inherits the fill of the rectangle
               // that completely encloses it (header background: fill + stroke path).
               {
@@ -15154,6 +16535,27 @@ export function init({
                 }
               }
 
+              // An HTML rowspan cannot cross the <thead>/<tbody> boundary, so every row covered
+              // by a rowspan that starts inside the header must belong to the header as well.
+              const extendHeaderRowCountOverRowSpans = (headerRowCount: number): number => {
+                const spans = Object.values(merges) as Array<{ row: number; height: number }>;
+                let extendedCount = headerRowCount;
+                let changed = true;
+
+                while (changed) {
+                  changed = false;
+                  for (const span of spans) {
+                    const spanEnd = span.row + span.height;
+                    if (span.row < extendedCount && spanEnd > extendedCount) {
+                      extendedCount = spanEnd;
+                      changed = true;
+                    }
+                  }
+                }
+
+                return Math.min(extendedCount, rowsCount);
+              };
+
               // We consider only the sequence of ranges starting at the top of the table to be headers.
               // False “headers” in the middle of the table should not cause the first N rows to be converted to <th>.
               const topHeaderRowCount = (() => {
@@ -15206,19 +16608,38 @@ export function init({
                   .slice(0, -1)
                   .filter((horizon: any) => horizon.y > chainEdge + tolerance).length;
 
-                return Math.min(count, gridRowsInChain);
+                return extendHeaderRowCountOverRowSpans(Math.min(count, gridRowsInChain));
               })();
 
               const COLLAPSE_GUTTER_COLUMNS = true;
               const modalTextHeight = +findMod(coordinates.map(item => item.height)) || 0;
               const gutterColumns = new Set<number>();
+
+              // A panel table is a text-aligned table inside a ruled frame. When the frame is its only ruling,
+              // its columns are not ruled either, so an empty column between text columns is plain whitespace.
+              const hasInnerRule = (values: number[] = [], bounds: number[] = []): boolean => {
+                if (!bounds.length) {
+                  return false;
+                }
+                const low = Math.min(...bounds) + lineMaxWidth;
+                const high = Math.max(...bounds) - lineMaxWidth;
+                return values.some(value => value > low && value < high);
+              };
+              const isRuledOnlyByFrame =
+                !!tableGroup?.isPanelTable &&
+                !hasInnerRule(tableGroup.edgesRows, tableGroup.rows) &&
+                !hasInnerRule(tableGroup.edgesCols, tableGroup.cols) &&
+                !(tableGroup.rectanglesRows || []).length;
+              // Without any rules or fills an empty column is only an artefact of the column borders.
+              const isTextOnlyTable =
+                (!(tableGroup?.edgesRows || []).length && !(tableGroup?.rectanglesRows || []).length) || isRuledOnlyByFrame;
+
               if (COLLAPSE_GUTTER_COLUMNS && modalTextHeight > 0) {
                 for (let c = 1; c < colsCount - 1; c++) {
                   const width = verticles[c + 1].x - verticles[c].x;
+
                   const isEmpty = !physicalTextColumns.has(c); //old:table.array.every(row => !(row[c]?.str || '').trim());
-                  // Without any rules or fills an empty column is only an artefact of the column borders.
-                  const isTextOnlyTable =
-                    !(tableGroup?.edgesRows || []).length && !(tableGroup?.rectanglesRows || []).length;
+
 
                   if (isEmpty && (width <= modalTextHeight * 1.2 || isTextOnlyTable)) {
                     gutterColumns.add(c);
@@ -15480,6 +16901,37 @@ export function init({
                     return table.array[rootRow]?.[rootCol]?.['fillColor'] ?? null;
                   }
 
+                  // Внешние линии таблицы (верх и низ) могут лежать за границей строк сетки
+                  // на толщину линии. В group.edges они не попадают, а контур заливки шапки
+                  // того же цвета, что и заливка, отбрасывается как "поглощённый".
+                  // Берём такие линии со страницы - только для самой верхней и самой нижней линии.
+                  const outerRuleReach = Math.max(lineMaxWidth * 2, borderSize * 4, 2);
+                  const outerTableWidth = tableBBox.x[1] - tableBBox.x[0];
+
+                  const outerRuleEdges = (pageGroup?.edges || []).filter((edge: any) => {
+                    if (!isBorderCarrier(edge)) {
+                      return false;
+                    }
+
+                    if (!(edge.height < lineMaxWidth && edge.width > lineMaxWidth)) {
+                      return false;
+                    }
+
+                    const center = edge.y + edge.height / 2;
+                    const nearTop = Math.abs(center - tableBBox.y[1]) <= outerRuleReach;
+                    const nearBottom = Math.abs(center - tableBBox.y[0]) <= outerRuleReach;
+
+                    if (!nearTop && !nearBottom) {
+                      return false;
+                    }
+
+                    const overlap =
+                      Math.min(edge.x + edge.width, tableBBox.x[1]) -
+                      Math.max(edge.x, tableBBox.x[0]);
+
+                    return outerTableWidth > 0 && overlap >= outerTableWidth * 0.85;
+                  });
+
                   // One colour per slot of a grid line. A slot is the stretch of the line
                   // between two neighbouring cells; the fills of both are known.
                   function planGridLine(isHorizontalLine: boolean, lineIndex: number): Array<string | null> {
@@ -15543,18 +16995,36 @@ export function init({
                     // A genuine border is the first candidate colour that is not just the
                     // edge of a neighbouring fill.
 
-                    const genuine = slots.map(slot => {
+                    const isOuterHorizontalLine =
+                      isHorizontalLine && (lineIndex === 0 || lineIndex === horizons.length - 1);
+
+                    const genuine = slots.map((slot) => {
                       const idealLine = isHorizontalLine
                         ? { x1: slot.from, y1: axis, x2: slot.to, y2: axis }
                         : { x1: axis, y1: slot.from, x2: axis, y2: slot.to };
 
-                      const candidates = getSegmentColorCandidates(idealLine, isHorizontalLine).filter(
-                        ([color]) => !isBorderAbsorbedByFills(color, slot.fills),
+                      const isNotAbsorbed = ([color]: [string, number]): boolean =>
+                        !isBorderAbsorbedByFills(color, slot.fills);
+
+                      let candidates = getSegmentColorCandidates(idealLine, isHorizontalLine).filter(
+                        isNotAbsorbed
                       );
+
+                      // верх/низ: единственный найденный цвет совпал с заливкой шапки
+                      if (!candidates.length && isOuterHorizontalLine && outerRuleEdges.length) {
+                        candidates = collectBorderColors(
+                          idealLine,
+                          outerRuleEdges,
+                          true,
+                          Math.abs(idealLine.x2 - idealLine.x1)
+                        ).filter(isNotAbsorbed);
+                      }
 
                       // A color that matches the fill of one of the adjacent cells is the edge of that fill itself
                       // (legend below the table), not the table border; it is used only if there are no other candidates
-                      const ownBorder = candidates.find(([color]) => !slot.fills.some(fill => fill && fill === color));
+                      const ownBorder = candidates.find(
+                        ([color]) => !slot.fills.some((fill) => fill && fill === color)
+                      );
                       const candidate = ownBorder || candidates[0];
 
                       return candidate ? candidate[0] : null;

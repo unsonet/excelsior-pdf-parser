@@ -3,6 +3,7 @@
 
 import { uniqueArr } from "@unsonet/js-utils";
 import { isVisibleVector, hasVectorColor } from "./pdf-vector-utils";
+import { DEBUG_LOG } from "./pdf-log";
 
 // ("Indicators", "Offense charged").
 export function inferHeaderRowSpans(options: {
@@ -1074,6 +1075,293 @@ export function inferMergesFromFillRectangles(options: {
             );
 
     }
+}
+
+/**
+ * Склейка по цвету: серия одноцветных ячеек одной колонки, нарисованных
+ * отдельными прямоугольниками (по одному на строку), - это одна объединённая
+ * ячейка, если в ней одна подпись, стоящая посередине области.
+ *
+ * Условия:
+ *  - не меньше MIN_RUN_ROWS строк подряд с одной и той же заливкой;
+ *  - между строками нет настоящей (не поддельной) горизонтальной линии;
+ *  - в серии ровно один текстовый блок (в одной строке);
+ *  - подпись по вертикали в центре области.
+ */
+export function inferMergesFromAdjacentFills(options: {
+  tableGroup: any;
+  pageGroup: any;
+  verticles: any[];
+  horizons: any[];
+  merges: Record<string, any>;
+  mergeAlias: Record<string, string>;
+  lineMaxWidth: number;
+}): void {
+  const { tableGroup, pageGroup, verticles, horizons, merges, mergeAlias, lineMaxWidth } = options;
+
+  const MIN_RUN_ROWS = 3;
+
+  const rowsCount = horizons.length - 1;
+  const colsCount = verticles.length - 1;
+
+  if (!tableGroup || rowsCount < MIN_RUN_ROWS || colsCount < 1) {
+    return;
+  }
+
+  const borderSize = tableGroup.borderSize || 0.57;
+  const tolerance = Math.max(1, borderSize * 3);
+
+  const fillRectangles = uniqueArr(
+    [...(tableGroup.rectangles || []), ...(pageGroup?.rectangles || [])].filter(
+      (rect: any) =>
+        rect?.fillColor &&
+        isVisibleVector(rect) &&
+        Number(rect.width) > 0 &&
+        Number(rect.height) > 0
+    ),
+    ['x', 'y', 'width', 'height']
+  );
+
+  if (!fillRectangles.length) {
+    return;
+  }
+
+  const findGridIndex = (grid: any[], value: number, axis: 'x' | 'y'): number => {
+    let result = -1;
+    let minDistance = Infinity;
+
+    for (let index = 0; index < grid.length; index++) {
+      const gridValue = Number(axis === 'x' ? grid[index]?.x : grid[index]?.y);
+
+      if (!Number.isFinite(gridValue)) {
+        continue;
+      }
+
+      const distance = Math.abs(gridValue - value);
+
+      if (distance < minDistance) {
+        minDistance = distance;
+        result = index;
+      }
+    }
+
+    return minDistance <= tolerance ? result : -1;
+  };
+
+  // заливка ячеек, нарисованных ровно одним прямоугольником на одну ячейку
+  const cellFill: Array<Array<string | null>> = Array.from(
+    { length: rowsCount },
+    () => Array(colsCount).fill(null)
+  );
+
+  fillRectangles.forEach((rect: any) => {
+    const x1 = Math.min(rect.x, rect.x + rect.width);
+    const x2 = Math.max(rect.x, rect.x + rect.width);
+    const y1 = Math.min(rect.y, rect.y + rect.height);
+    const y2 = Math.max(rect.y, rect.y + rect.height);
+
+    const colA = findGridIndex(verticles, x1, 'x');
+    const colB = findGridIndex(verticles, x2, 'x');
+    const rowA = findGridIndex(horizons, y1, 'y');
+    const rowB = findGridIndex(horizons, y2, 'y');
+
+    if ([colA, colB, rowA, rowB].some((index) => index < 0)) {
+      return;
+    }
+
+    const colStart = Math.min(colA, colB);
+    const colEnd = Math.max(colA, colB);
+    const rowStart = Math.min(rowA, rowB);
+    const rowEnd = Math.max(rowA, rowB);
+
+    if (rowEnd - rowStart === 1 && colEnd - colStart === 1) {
+      cellFill[rowStart][colStart] = rect.fillColor;
+    }
+  });
+
+  const realHorizontalEdges = uniqueArr(
+    [...(tableGroup.edges || []), ...(pageGroup?.edges || [])].filter(
+      (edge: any) =>
+        edge &&
+        isVisibleVector(edge) &&
+        !edge._isFakeLine &&
+        edge.height < lineMaxWidth &&
+        edge.width > lineMaxWidth
+    ),
+    ['x', 'y', 'width', 'height']
+  );
+
+  const hasRealLineAt = (y: number, x1: number, x2: number): boolean => {
+    const requiredOverlap = Math.max(lineMaxWidth, (x2 - x1) * 0.5);
+
+    return realHorizontalEdges.some((edge: any) => {
+      if (Math.abs(edge.y + edge.height / 2 - y) > tolerance) {
+        return false;
+      }
+
+      const overlap = Math.max(
+        0,
+        Math.min(edge.x + edge.width, x2) - Math.max(edge.x, x1)
+      );
+
+      return overlap >= requiredOverlap;
+    });
+  };
+
+  const textBlocks = (tableGroup.coordinates || []).filter(
+    (block: any) =>
+      block?.str?.trim() &&
+      [block.x, block.y, block.width, block.height].every(Number.isFinite)
+  );
+
+  const getBlockCell = (block: any): { row: number; col: number } | null => {
+    const centerX = block.x + block.width / 2;
+    const centerY = block.y + block.height / 2;
+
+    let row = -1;
+    let col = -1;
+
+    for (let index = 0; index < rowsCount; index++) {
+      if (centerY <= horizons[index].y && centerY > horizons[index + 1].y) {
+        row = index;
+        break;
+      }
+    }
+
+    for (let index = 0; index < colsCount; index++) {
+      if (centerX >= verticles[index].x && centerX < verticles[index + 1].x) {
+        col = index;
+        break;
+      }
+    }
+
+    return row >= 0 && col >= 0 ? { row, col } : null;
+  };
+
+  const createMerge = (
+    rowStart: number,
+    rowEnd: number,
+    colStart: number,
+    colEnd: number
+  ): boolean => {
+    const rootKey = `${rowStart}-${colStart}`;
+
+    if (merges[rootKey] || mergeAlias[rootKey]) {
+      return false;
+    }
+
+    const arr: string[] = [];
+
+    for (let row = rowStart; row < rowEnd; row++) {
+      for (let col = colStart; col < colEnd; col++) {
+        const key = `${row}-${col}`;
+
+        if (mergeAlias[key] || (merges[key] && key !== rootKey)) {
+          return false;
+        }
+
+        arr.push(key);
+      }
+    }
+
+    const widthArr: string[] = [];
+    const heightArr: string[] = [];
+
+    for (let col = colStart; col < colEnd; col++) {
+      widthArr.push(`${rowStart}-${col}`);
+    }
+
+    for (let row = rowStart; row < rowEnd; row++) {
+      heightArr.push(`${row}-${colStart}`);
+    }
+
+    merges[rootKey] = {
+      row: rowStart,
+      col: colStart,
+      arr,
+      widthArr,
+      heightArr,
+      width: colEnd - colStart,
+      height: rowEnd - rowStart,
+    };
+
+    arr.forEach((key) => {
+      if (key !== rootKey) {
+        mergeAlias[key] = rootKey;
+      }
+    });
+
+    return true;
+  };
+
+  const isMerged = (key: string): boolean => !!mergeAlias[key] || !!merges[key];
+
+  const tryMerge = (col: number, first: number, last: number): void => {
+    const labels = textBlocks.filter((block: any) => {
+      const cell = getBlockCell(block);
+
+      return !!cell && cell.col === col && cell.row >= first && cell.row <= last;
+    });
+
+    if (labels.length !== 1) {
+      return;
+    }
+
+    // подпись должна быть в центре цветной области
+    const runTop = horizons[first].y;
+    const runBottom = horizons[last + 1].y;
+    const runHeight = runTop - runBottom;
+    const rowHeight = runHeight / (last - first + 1);
+    const labelCenter = labels[0].y + labels[0].height / 2;
+    const runCenter = (runTop + runBottom) / 2;
+
+    if (Math.abs(labelCenter - runCenter) > Math.max(rowHeight * 0.75, runHeight * 0.15)) {
+      return;
+    }
+
+    if (createMerge(first, last + 1, col, col + 1)) {
+      DEBUG_LOG &&
+        console.error('[FILL RUN MERGED]', {
+          col,
+          rows: last - first + 1,
+          label: String(labels[0].str).trim(),
+          fill: cellFill[first][col],
+        });
+    }
+  };
+
+  for (let col = 0; col < colsCount; col++) {
+    let runStart = -1;
+
+    const closeRun = (runEnd: number): void => {
+      if (runStart >= 0 && runEnd - runStart + 1 >= MIN_RUN_ROWS) {
+        tryMerge(col, runStart, runEnd);
+      }
+
+      runStart = -1;
+    };
+
+    for (let row = 0; row < rowsCount; row++) {
+      const fill = cellFill[row][col];
+      const key = `${row}-${col}`;
+
+      const continuesRun =
+        runStart >= 0 &&
+        !!fill &&
+        fill === cellFill[row - 1][col] &&
+        !isMerged(key) &&
+        !hasRealLineAt(horizons[row].y, verticles[col].x, verticles[col + 1].x);
+
+      if (continuesRun) {
+        continue;
+      }
+
+      closeRun(row - 1);
+      runStart = fill && !isMerged(key) ? row : -1;
+    }
+
+    closeRun(rowsCount - 1);
+  }
 }
 
 export function validateColumnMerges(options: {
