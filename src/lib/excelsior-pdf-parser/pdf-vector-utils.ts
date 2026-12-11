@@ -169,3 +169,37 @@ export function isFillBandRemnant(edge: any, fillRectangles: any[]): boolean {
             rect.y + rect.height >= edge.y - gap
     );
 }
+
+
+/**
+ * Right edge of the bottom line of a text block.
+ *
+ * For a one-line block it equals x + width. A multi-line block is as wide as its widest
+ * line, which says nothing about where the text of its last line ends; a superscript that
+ * follows the block stands at the end of that last line.
+ */
+export function getBlockBottomLineRight(block: any): number {
+  const BASELINE_TOLERANCE = 0.5;
+  const fallback = block.x + block.width;
+
+  const glyphs = (Array.isArray(block?.chars) ? block.chars : []).filter(
+    (glyph: any) =>
+      glyph &&
+      typeof glyph === 'object' &&
+      !glyph.isLineBreak &&
+      [glyph.x, glyph.y, glyph.charWidth].every(Number.isFinite)
+  );
+
+  if (!glyphs.length) {
+    return fallback;
+  }
+
+  const bottomBaseline = Math.min(...glyphs.map((glyph: any) => glyph.y));
+  const right = Math.max(
+    ...glyphs
+      .filter((glyph: any) => glyph.y - bottomBaseline <= BASELINE_TOLERANCE)
+      .map((glyph: any) => glyph.x + glyph.charWidth)
+  );
+
+  return Number.isFinite(right) ? right : fallback;
+}

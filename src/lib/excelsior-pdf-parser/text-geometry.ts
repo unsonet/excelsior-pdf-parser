@@ -1,3 +1,4 @@
+import { DEBUG_LOG } from "./pdf-log";
 
 export function isRotatedText(item) {
     const transform = item?.transform;
@@ -156,9 +157,23 @@ export function isSameFont(a, b) {
  * the content stream is scaled by the CTM and positions are printed with a limited precision, so
  * bit-identical y values cannot be expected. Without it every fragment boundary became a line break.
  */
-export function isSameBaseline(first: any, second: any, textHeight: number): boolean {
-  const tolerance = Math.max(0.05, textHeight * 0.5);
-  return Math.abs(first.transform[5] - second.transform[5]) <= tolerance;
+function isSameBaseline(first: any, second: any, textHeight: number): boolean {
+  const getFragmentHeight = (item: any): number => Math.abs(item?.transform?.[3]) || item?.height || 0;
+
+  // The shift is measured across the reading direction, so rotated text is judged like horizontal text.
+  const distance = getTextLineDistance(first, second);
+
+  // A super- or subscript may be shifted by up to ~0.6 of the height of the text it belongs to,
+  // while the next real line is at least one font size away.
+  const referenceHeight = Math.max(textHeight, getFragmentHeight(first), getFragmentHeight(second));
+  const tolerance = Math.max(0.05, referenceHeight * 0.6);
+
+  DEBUG_LOG &&
+    distance > Math.max(0.05, textHeight * 0.5) &&
+    distance <= tolerance &&
+    console.error('[SAME BASELINE: SHIFTED FRAGMENT]', { distance: +distance.toFixed(2), tolerance: +tolerance.toFixed(2) });
+
+  return distance <= tolerance;
 }
 
 // Numeric cell of a data row: decimals/thousands ("5,664"), a Japanese negative ("△747")
@@ -180,4 +195,110 @@ export function getItemRight(item: any): number {
 
 export function getTextContentItemId(textContentItem) {
     return textContentItem ? [textContentItem.transform[5], textContentItem.transform[4]].join('-') : null;
+}
+
+
+export type TextBox = { left: number; right: number; bottom: number; top: number; h: number };
+
+export function isPlainHorizontalText(item: any): boolean {
+  return (
+    !!item?.transform &&
+    !item.imageName &&
+    (item.str || '').trim().length > 0 &&
+    isHorizontalText(item) &&
+    !isRotatedText(item)
+  );
+}
+
+/**
+ * Whitespace at the start of a fragment is evidence that it continues the previous one only
+ * when the PDF itself contains it. A space the interpreter inserted while merging two
+ * fragments has no position of its own (extractCoordinates strips it for the same reason).
+ */
+export function startsWithRealWhitespace(item: any): boolean {
+  const firstGlyph = (item?.chars || []).find((glyph: any) => glyph && typeof glyph === 'object');
+  const isInterpreterSpace = !!firstGlyph?.isSpace && !Number.isFinite(firstGlyph.x);
+
+  return !isInterpreterSpace && /^[^\S\r\n]/u.test(item?.str || '');
+}
+
+/**
+ * Does whitespace between two fragments prove that they belong to one cell?
+ *
+ * - Whitespace that the PDF itself contains: always yes.
+ * - A leading space without a position of its own was inserted by the interpreter. PDF.js saw a gap
+ *   between the fragments, but the space says nothing about its size. It is accepted only while the gap
+ *   still looks like a word space: justified text stretches it to ~2 heights of the font,
+ *   a gap between columns is wider.
+ */
+export function hasInlineWhitespaceBetween(previousItem: any, currentItem: any): boolean {
+  const WORD_SPACE_GAP_IN_HEIGHTS = 3;
+
+  if (/[^\S\r\n]$/u.test(previousItem?.str || '') || startsWithRealWhitespace(currentItem)) {
+    return true;
+  }
+
+  if (!/^[^\S\r\n]/u.test(currentItem?.str || '')) {
+    return false;
+  }
+
+  if (!previousItem?.transform || !currentItem?.transform) {
+    return true;
+  }
+
+  const getHeight = (item: any): number => Math.abs(item.transform[3]) || item.height || 1;
+  const previousLeft = previousItem.transform[4];
+  const previousRight = previousLeft + (previousItem.width || 0);
+  const currentLeft = currentItem.transform[4];
+  const currentRight = currentLeft + (currentItem.width || 0);
+  const gap = Math.max(0, currentLeft - previousRight, previousLeft - currentRight);
+  const maxHeight = Math.max(getHeight(previousItem), getHeight(currentItem));
+  const isWordSpace = gap <= maxHeight * WORD_SPACE_GAP_IN_HEIGHTS;
+
+  DEBUG_LOG &&
+    isWordSpace &&
+    gap > maxHeight * 1.5 &&
+    console.error('[WIDE GAP KEPT IN ONE CELL]', {
+      gap: +gap.toFixed(2),
+      height: +maxHeight.toFixed(2),
+      text: `${previousItem.str}|${currentItem.str}`,
+    });
+
+  return isWordSpace;
+}
+
+/** A stray space between fragments: it has no geometry that could decide anything. */
+export function isBlankText(item: any): boolean {
+  return !!item?.transform && !item.imageName && typeof item.str === 'string' && item.str.trim().length === 0;
+}
+
+export function getTextBox(item: any): TextBox {
+  const transform = item.transform;
+  const h = Math.abs(transform[3]) || item.height || 1;
+
+  return {
+    left: transform[4],
+    right: transform[4] + (item.width || 0),
+    bottom: transform[5],
+    top: transform[5] + h,
+    h,
+  };
+}
+
+/**
+ * Same criteria as the superscript lookup of extractTableData (keep them in sync):
+ * a smaller fragment, raised above the baseline of the host and standing right at its end.
+ */
+export function isSuperscriptOf(candidate: any, host: any, normalHeight: number): boolean {
+  const candidateBox = getTextBox(candidate);
+  const hostBox = getTextBox(host);
+  const raised = candidateBox.bottom - hostBox.bottom;
+
+  return (
+    candidateBox.h < normalHeight * 0.75 &&
+    hostBox.h >= candidateBox.h * 1.25 &&
+    raised > 0.5 &&
+    raised <= hostBox.h * 0.7 &&
+    Math.abs(candidateBox.left - getItemRight(host)) <= Math.max(candidateBox.h * 0.75, 1)
+  );
 }

@@ -497,14 +497,63 @@ export function attachToContinuation(target: any, flushed: any): void {
     ];
 }
 
+function getSymbolsBetween(relatedStr: string, prevStr: string, curStr: string): string | null {
+    if (!relatedStr || !prevStr || !curStr) {
+        return null;
+    }
+
+    const prevIndex = relatedStr.indexOf(prevStr);
+
+    if (prevIndex === -1) {
+        return null;
+    }
+
+    const prevEnd = prevIndex + prevStr.length;
+    // Spaces at the boundaries of a preliminary fragment are not
+    // necessarily present in the related text item.
+    const curContent = curStr.trim();
+
+    if (!curContent) {
+        return null;
+    }
+
+    const curIndex = relatedStr.indexOf(curContent, prevEnd);
+
+    if (curIndex === -1) {
+        return null;
+    }
+
+    return relatedStr.slice(prevEnd, curIndex);
+}
+
+/**
+ * Joins text fragments cut from one PDF.js text item. A word space is inserted
+ * unless the PDF.js text proves that the fragments were adjacent, otherwise
+ * "10/10/201" + "2" turns into "10/10/201 2". Without a source text the previous
+ * behaviour (always a space) is kept.
+ */
+function joinFragmentTexts(parts: string[], sourceText?: string): string {
+    return parts
+        .filter((part) => part.trim().length)
+        .reduce((joined, part, index, textParts) => {
+            if (index === 0) {
+                return part;
+            }
+
+            const between = getSymbolsBetween(sourceText || '', textParts[index - 1], part);
+
+            return `${joined}${between === '' ? '' : ' '}${part}`;
+        }, '');
+}
+
 // Original behaviour, kept for rotated text: fragments of a rotated (multi-line) header lie
 // at different transform[5] values along the reading direction, so the whole bucket is
 // one text item.
-export function mergeCachedBucketAsWhole(cachedItems: any[]): any {
-    const mergedStr = cachedItems
-        .map(item => item?.str || '')
-        .filter(part => part.trim().length)
-        .join(' ');
+export function mergeCachedBucketAsWhole(cachedItems: any[], source?: any): any {
+    const mergedStr = joinFragmentTexts(
+        cachedItems.map((item) => item?.str || ''),
+        source?.str
+    );
 
     const mergedChars = cachedItems.reduce(
         (chars, item) => chars.concat(item?.chars || []),

@@ -2,7 +2,7 @@
 // import * as Path from 'path';
 // import { fileURLToPath } from 'url';
 // import { dirname } from 'path';
-import { getTextDirection, findClosestIndex, parseRGB, getMergedArray, uniqueArr, findMod, findAverage, caseIndependentCompare, splitByIndex, checkRectangleRanges, removeByIndexes, getSplitEdgeRange, getOnePercentOfAbsoluteDifference, typeValue, sortArrayOfObjects, deepSet, stringifyPseudoJson, isSequentialIndexRow } from '@unsonet/js-utils'
+import { getTextDirection, findClosestIndex, parseRGB, getMergedArray, uniqueArr, findMod, findAverage, caseIndependentCompare, splitByIndex, checkRectangleRanges, removeByIndexes, getSplitEdgeRange, getOnePercentOfAbsoluteDifference, typeValue, sortArrayOfObjects, deepSet, stringifyPseudoJson, isSequentialIndexRow, isRowMatchingColumnFormats } from '@unsonet/js-utils'
 import { buildDebugReport, DebugOptions } from '../pdftrace-debug-kit/pdf-debug';
 import { headerIndicatorWords as _headerIndicatorWords, OPS as _OPS, isLeaderGlyph, isLeaderOnlyText, LEADER_CHARS, LEADER_RUN, LEADER_THEN_CONTENT, LEADER_TRAILING_RUN, LINE_MAX_WIDTH, materializeLeaderGaps, materializeWordGaps } from '../constants';
 import {
@@ -20,6 +20,7 @@ import {
   transformFn,
 } from './pdf-operator-utils';
 import {
+  getBlockBottomLineRight,
   hasVectorColor,
   isEdgeFilledEvenOdd,
   isFillBandRemnant,
@@ -39,7 +40,9 @@ import { createRangeIndex, getBoxRange, getCheckedRange, getTextYRange } from '.
 import { DEBUG_LOG, verifySameResult } from './pdf-log';
 import { bidiVisualToLogical } from './text-chars';
 import { RuleFrame, FrameItems, PanelTable } from './table-group-postprocess';
-
+import { hasInlineWhitespaceBetween, startsWithRealWhitespace, TextBox } from './text-geometry';
+import { findRepeatedLabelRun, isOneLabelPerRepetition } from './repeated-headers';
+import { buildTextLines, getLineSeparators, getParagraphSeparators, TextLine } from './text-lines';
 
 
 // const __filename = fileURLToPath(import.meta.url);
@@ -326,11 +329,11 @@ export function init({
           // Original behaviour, kept for rotated text: fragments of a rotated (multi-line) header lie
           // at different transform[5] values along the reading direction, so the whole bucket is
           // one text item.
-          function mergeCachedBucketAsWhole(cachedItems: any[]): any {
-            const mergedStr = cachedItems
-              .map(item => item?.str || '')
-              .filter(part => part.trim().length)
-              .join(' ');
+          function mergeCachedBucketAsWhole(cachedItems: any[], source: any): any {
+            const mergedStr = joinFragmentTexts(
+              cachedItems.map((item) => item?.str || ''),
+              source?.str
+            );
 
             const mergedChars = cachedItems.reduce(
               (chars, item) => chars.concat(item?.chars || []),
@@ -379,9 +382,10 @@ export function init({
                 item => item?.transform && (isRotatedTextItem(item) || isRotatedText(item))
               );
               if (isRotatedBucket) {
-                tableContentItems.push(mergeCachedBucketAsWhole(cachedItems));
+                tableContentItems.push(mergeCachedBucketAsWhole(cachedItems, source));
                 continue;
               }
+
 
               // Fragments with text define the line; whitespace-only fragments
               // (possibly attached from a neighbouring line) must not move it.
@@ -424,10 +428,7 @@ export function init({
               const right = Math.max(...lineItems.map(getItemRight));
               const flushed = {
                 ...first,
-                str: lineItems
-                  .map(item => item?.str || '')
-                  .filter(part => part.trim().length)
-                  .join(' '),
+                str: joinFragmentTexts(lineItems.map((item: any) => item?.str || ''), source?.str),
                 chars: mergedChars,
                 hasEOT: true,
                 hasEOL: lineItems[lineItems.length - 1]?.hasEOL || false,
@@ -630,6 +631,25 @@ export function init({
             );
           }
 
+          function isPageBackgroundRect(x: number, y: number, width: number, height: number): boolean {
+            const tolerance = 1;
+
+            const hasPageSize =
+              Math.abs(width - pageWidth) < tolerance &&
+              Math.abs(height - pageHeight) < tolerance &&
+              Math.abs(x) < tolerance &&
+              Math.abs(y) < tolerance;
+
+            // The background may extend beyond the page box (bleed), so equality of sizes is not enough.
+            const coversWholePage =
+              x <= tolerance &&
+              y <= tolerance &&
+              x + width >= pageWidth - tolerance &&
+              y + height >= pageHeight - tolerance;
+
+            return hasPageSize || coversWholePage;
+          }
+
           // Rectangular paths drawn with both fill and stroke (fillStroke / closeFillStroke).
           // They are not included in the rectangles (which are fill-only), so we copy them separately:
           // They are needed only to fill the cells in the output and do not affect the grid in any way.
@@ -684,12 +704,7 @@ export function init({
               }
 
               // We do not consider the background of the entire page to be a cell fill
-              const isFullPageRect =
-                Math.abs(width - pageWidth) < 1 &&
-                Math.abs(height - pageHeight) < 1 &&
-                Math.abs(x) < 1 &&
-                Math.abs(y) < 1;
-              if (isFullPageRect) {
+              if (isPageBackgroundRect(x, y, width, height)) {
                 continue;
               }
 
@@ -712,7 +727,7 @@ export function init({
           let rectOutsideLogged = 0;
           let outlineLogged = 0;
 
-          const DEBUG_DUMP_CONTENT = true;
+          const DEBUG_DUMP_CONTENT = DEBUG_LOG;
           if (DEBUG_DUMP_CONTENT) {
             let content = opList.fnArray
               .map(item => Object.keys(OPS).find(key => OPS[key] == item))
@@ -999,11 +1014,7 @@ export function init({
                     continue; // прямоугольник испорчен реконструкцией
                   }
                   // We skip the full‑size background rectangles/page cropping
-                  let isFullPageRect =
-                    Math.abs(rwidth - pageWidth) < 1 &&
-                    Math.abs(rheight - pageHeight) < 1 &&
-                    Math.abs(rx) < 1 &&
-                    Math.abs(ry) < 1;
+                  const isFullPageRect = isPageBackgroundRect(rx, ry, rwidth, rheight);
 
                   // A WHITE fill covering almost the whole page is a page background. The exact-size
                   // check above misses it when the background is drawn for another paper size
@@ -1262,7 +1273,7 @@ export function init({
                 current.pendingClip = false;
               }
 
-            } else if (fn === OPS.save) {
+            } else if (fn === OPS.save || fn === OPS.beginAnnotation) {
               transformStack.push({
                 transformMatrix: [...transformMatrix],
                 fillRGBColor: [...(current.fillRGBColor || [])],
@@ -1284,7 +1295,27 @@ export function init({
               });
               current['vectorType'] = null;
               current['vectorCache'] = null;
-            } else if (fn === OPS.restore) {
+
+              if (fn === OPS.beginAnnotation) {
+                // args = [id, rect, transform, matrix, hasOwnCanvas]. pdf.js draws an annotation on top of the page
+                // content in the initial state: transform (appearance bbox -> rect), then matrix.
+                const [, , annotationTransform, annotationMatrix] = args as any[];
+                const toMatrix = (value: any): number[] => {
+                  const matrix = normalizeNumericArgs(value);
+
+                  return matrix.length >= 6 ? matrix : [..._defaultTransformMatrix];
+                };
+
+                transformMatrix = transformFn(
+                  transformFn([..._defaultTransformMatrix], toMatrix(annotationTransform)),
+                  toMatrix(annotationMatrix)
+                );
+                current.clipBox = null;
+                current.pendingClip = false;
+                DEBUG_LOG && console.error('[ANNOTATION]', { id: args?.[0], rect: args?.[1] });
+              }
+
+            } else if (fn === OPS.restore || fn === OPS.endAnnotation) {
               const savedState = transformStack.pop();
               if (savedState) {
                 transformMatrix = [...savedState.transformMatrix];
@@ -3884,16 +3915,30 @@ export function init({
             if (Math.abs(secondStart.left - firstEnd.right) > tolerance) return false;
 
             const junctionX = (firstEnd.right + secondStart.left) / 2;
-            const hasRuleBetween = [...(edges || []), ...(rectanglesEdges || [])].some(edge => {
-              if (!isVisibleVector(edge)) return false;
+            const hasRuleBetween = [...(edges || []), ...(rectanglesEdges || [])].some((edge) => {
+              if (!isVisibleVector(edge)) {
+                return false;
+              }
+
               const isVertical = edge.width < lineMaxWidth * 2 && edge.height > lineMaxWidth;
-              return (
-                isVertical &&
-                edge.x + edge.width >= junctionX - tolerance &&
-                edge.x <= junctionX + tolerance &&
+
+              if (!isVertical) {
+                return false;
+              }
+
+              const isAtJunction =
+                edge.x + edge.width >= junctionX - tolerance && edge.x <= junctionX + tolerance;
+
+              // A rule that passes between the glyph origins separates the glyphs even when
+              // it crosses the glyph box itself (text overflowing into the next cell).
+              const ruleCenter = edge.x + edge.width / 2;
+              const passesBetweenOrigins = ruleCenter > firstEnd.left && ruleCenter < secondStart.left;
+
+              const isOnTextLine =
                 secondStart.y >= edge.y - tolerance &&
-                secondStart.y <= edge.y + edge.height + tolerance
-              );
+                secondStart.y <= edge.y + edge.height + tolerance;
+
+              return (isAtJunction || passesBetweenOrigins) && isOnTextLine;
             });
 
             return !hasRuleBetween;
@@ -4451,7 +4496,202 @@ export function init({
             return direction;
           }
 
+          function isPlainHorizontalText(item: any): boolean {
+            return (
+              !!item?.transform &&
+              !item.imageName &&
+              (item.str || '').trim().length > 0 &&
+              isHorizontalText(item) &&
+              !isRotatedText(item)
+            );
+          }
 
+          /** A stray space between fragments: it has no geometry that could decide anything. */
+          function isBlankText(item: any): boolean {
+            return !!item?.transform && !item.imageName && typeof item.str === 'string' && item.str.trim().length === 0;
+          }
+
+          function getLastNonBlankBefore(index: number): any {
+            for (let position = index - 1; position >= 0; position--) {
+              if (!isBlankText(tableContentItems[position])) {
+                return tableContentItems[position];
+              }
+            }
+
+            return null;
+          }
+
+          function getTextBox(item: any): TextBox {
+            const transform = item.transform;
+            const h = Math.abs(transform[3]) || item.height || 1;
+
+            return {
+              left: transform[4],
+              right: transform[4] + (item.width || 0),
+              bottom: transform[5],
+              top: transform[5] + h,
+              h,
+            };
+          }
+
+          /**
+           * Same criteria as the superscript lookup of extractTableData (keep them in sync):
+           * a smaller fragment, raised above the baseline of the host and standing right at its end.
+           */
+          function isSuperscriptOf(candidate: any, host: any, normalHeight: number): boolean {
+            const candidateBox = getTextBox(candidate);
+            const hostBox = getTextBox(host);
+            const raised = candidateBox.bottom - hostBox.bottom;
+
+            return (
+              candidateBox.h < normalHeight * 0.75 &&
+              hostBox.h >= candidateBox.h * 1.25 &&
+              raised > 0.5 &&
+              raised <= hostBox.h * 0.7 &&
+              Math.abs(candidateBox.left - getItemRight(host)) <= Math.max(candidateBox.h * 0.75, 1)
+            );
+          }
+
+          /**
+           * A superscript ("st" of "1st") must be a fragment of its own: it is neither glued to the
+           * text before it with a space nor followed by a line break, and the table stage attaches it
+           * to its host as <sup>. When the main pass merged it into the cell of its host, it is cut
+           * out with a boundary on both sides. A superscript that is already separated is left alone.
+           */
+          function isolateSuperscriptItems(): void {
+            const normalHeight =
+              +findMod(tableContentItems.filter(isPlainHorizontalText).map((item: any) => getTextBox(item).h)) || 0;
+
+            if (!(normalHeight > 0)) {
+              return;
+            }
+
+            let hostIndex = -1;
+
+            for (let index = 0; index < tableContentItems.length; index++) {
+              const item = tableContentItems[index];
+
+              if (isBlankText(item)) {
+                continue;
+              }
+
+              if (!isPlainHorizontalText(item)) {
+                hostIndex = -1;
+                continue;
+              }
+
+              if (hostIndex >= 0 && isSuperscriptOf(item, tableContentItems[hostIndex], normalHeight)) {
+                // The host, the blank items after it and nothing else: they must still be one cell.
+                const run = tableContentItems.slice(hostIndex, index);
+
+                if (!run.some((fragment: any) => fragment.hasEOT)) {
+                  run[run.length - 1].hasEOT = true;
+                  item.hasEOT = true;
+                  DEBUG_LOG && console.error('[SUPERSCRIPT ISOLATED]', { text: String(item.str).trim() });
+                }
+              }
+
+              hostIndex = index;
+            }
+          }
+
+          /**
+           * Line breaks between fragments are decided while the page is still in its
+           * unrotated frame, where words of one visual line are stacked along the glyph
+           * axis and look like separate lines. The decision is usually stored on the empty
+           * spacer fragments between words (hasEOL); the watermark step later turns it into
+           * a "\n" on the preceding word. After the global rotation the real geometry is
+           * known: if the words around such a break lie on the same baseline inside one
+           * cell, the break is dropped and the words are joined with a normal space.
+           */
+          function restoreSameLineFragments(items: any[]): void {
+            const hasTrailingLineBreakGlyph = (item: any): boolean => {
+              const lastGlyph = item?.chars?.[item.chars.length - 1];
+              return !!lastGlyph && typeof lastGlyph === 'object' && !!lastGlyph.isLineBreak;
+            };
+
+            const carriesLineBreak = (item: any): boolean =>
+              !!item?.hasEOL || hasTrailingLineBreakGlyph(item);
+
+            const dropLineBreak = (item: any): void => {
+              if (hasTrailingLineBreakGlyph(item)) {
+                removeLineBreak(item);
+              }
+              item.hasEOL = false;
+            };
+
+            let joined = 0;
+            let skippedByCellBoundary = 0;
+            let skippedByGeometry = 0;
+
+            for (let index = 0; index < items.length - 1; index++) {
+              const source = items[index];
+              const isSpacer = isBlankText(source);
+
+              if (!carriesLineBreak(source) || (!isSpacer && !isPlainHorizontalText(source))) {
+                continue;
+              }
+
+              // The words the break sits between: the source itself (or the closest text
+              // fragment before a spacer) and the closest text fragment after it.
+              let previousIndex = index;
+              while (previousIndex >= 0 && isBlankText(items[previousIndex])) {
+                previousIndex--;
+              }
+
+              let nextIndex = index + 1;
+              while (nextIndex < items.length && isBlankText(items[nextIndex])) {
+                nextIndex++;
+              }
+
+              const previous = items[previousIndex];
+              const next = items[nextIndex];
+
+              if (!isPlainHorizontalText(previous) || !isPlainHorizontalText(next)) {
+                continue;
+              }
+
+              // A fragment or spacer that closes a cell (hasEOT) means the neighbour
+              // belongs to another cell: the break there is not ours to remove.
+              const spacers = items.slice(previousIndex + 1, nextIndex);
+
+              if (previous.hasEOT || spacers.some((spacer: any) => spacer.hasEOT)) {
+                skippedByCellBoundary++;
+                continue;
+              }
+
+              const textHeight = Math.max(Math.abs(previous.transform[3]) || previous.height || 1, 1);
+              const isSameLine =
+                isSameBaseline(previous, next, textHeight) && next.transform[4] >= previous.transform[4];
+
+              if (!isSameLine) {
+                skippedByGeometry++;
+                continue;
+              }
+
+              if (carriesLineBreak(previous)) {
+                dropLineBreak(previous);
+              }
+              spacers.forEach(dropLineBreak);
+
+              // The spacers are removed later, so the word space has to be explicit.
+              const gap = next.transform[4] - getItemRight(previous);
+              // The break stood between two separate words, so it is replaced by exactly one
+              // word space. The measured gap is not used: the right edge of a fragment includes
+              // its trailing spacing, which makes a touching pair look overlapped.
+              const endsWithSpace = /\s$/.test(String(previous.str || ''));
+              const startsWithSpace = /^\s/.test(String(next.str || ''));
+
+              if (!endsWithSpace && !startsWithSpace) {//old: gap >= Math.max(textHeight * 0.15, 0.5) && !endsWithSpace && !startsWithSpace
+                updateChars({ item: next, spaceNeeded: true, lineBreakNeeded: false });
+              }
+
+              joined++;
+            }
+
+            DEBUG_LOG &&
+              console.error('[SAME-LINE FRAGMENTS]', { joined, skippedByCellBoundary, skippedByGeometry });
+          }
 
           const globalRotationDirection = detectGlobalPageRotation();
 
@@ -4587,6 +4827,8 @@ export function init({
 
           tableContentItems = separateBorderlessColumns(tableContentItems);
           traceText('C: after separateBorderless');
+          tableContentItems = splitItemsAtVerticalRules(tableContentItems);
+
           for (let index = 1; index < tableContentItems.length; index++) {
             const previousItem = tableContentItems[index - 1];
             const currentItem = tableContentItems[index];
@@ -4595,15 +4837,19 @@ export function init({
               continue;
             }
 
+            // A blank item has no position worth judging: look at the visible fragment before it.
+            const visibleItem = isBlankText(previousItem) ? getLastNonBlankBefore(index) || previousItem : previousItem;
+
             /*
-             * A physical table separator has priority over any text-flow
-             * heuristic. If it exists between two adjacent fragments,
-             * they belong to different cells.
-             */
+            * A physical table separator has priority over any text-flow
+            * heuristic. If it exists between two adjacent fragments,
+            * they belong to different cells.
+            */
             const hasSeparator =
-              hasVerticalSeparatorBetween(previousItem, currentItem) ||
-              hasHorizontalSeparatorBetween(previousItem, currentItem) ||
-              hasFillBoundaryBetween(previousItem, currentItem);
+              hasVerticalSeparatorBetween(visibleItem, currentItem) ||
+              hasHorizontalSeparatorBetween(visibleItem, currentItem) ||
+              hasFillBoundaryBetween(visibleItem, currentItem);
+
 
             if (hasSeparator) {
               previousItem.hasEOT = true;
@@ -4734,6 +4980,10 @@ export function init({
 
           }
 
+          if (globalRotationDirection) {
+            restoreSameLineFragments(tableContentItems);
+          }
+
           const tableContentItemsStr = stringifyPseudoJson(
             tableContentItems,
             {
@@ -4786,39 +5036,138 @@ export function init({
           // 1.5 times the font height, and the fragment on the new line does not have a horizontal
           // overlap with the already accumulated block, or if there is an empty space between them
           // greater than 1.25 times the font height.
-          {
-            const isPlainHorizontalText = (item) =>
-              !!item?.transform &&
-              !item.imageName &&
-              (item.str || '').trim().length > 0 &&
-              isHorizontalText(item) &&
-              !isRotatedText(item);
 
-            const getBox = (item) => {
-              const t = item.transform;
-              const h = Math.abs(t[3]) || item.height || 1;
-              return {
-                left: t[4],
-                right: t[4] + (item.width || 0),
-                bottom: t[5],
-                top: t[5] + h,
-                h
-              };
+          isolateSuperscriptItems();
+
+          {
+            const extendChain = (chain: TextBox, box: TextBox, maxHeight: number): TextBox => ({
+              left: Math.min(chain.left, box.left),
+              right: Math.max(chain.right, box.right),
+              bottom: Math.min(chain.bottom, box.bottom),
+              top: Math.max(chain.top, box.top),
+              h: maxHeight,
+            });
+
+            // One line: the baselines differ by less than 0.6 of the smaller height
+            // (this tolerance also keeps super- and subscripts on the line of their host).
+            const isSameLine = (previousBox: TextBox, currentBox: TextBox): boolean =>
+              Math.abs(currentBox.bottom - previousBox.bottom) <= Math.max(Math.min(previousBox.h, currentBox.h) * 0.6, 2);
+
+            // The current fragment starts a lower line: it is below the previous one by more than
+            // 0.6 of the larger height.
+            const isNextLine = (previousBox: TextBox, currentBox: TextBox): boolean =>
+              previousBox.bottom - currentBox.bottom > Math.max(previousBox.h, currentBox.h) * 0.6;
+
+            const isSeparateCell = (
+              previousItem: any,
+              currentItem: any,
+              previousBox: TextBox,
+              currentBox: TextBox,
+              chain: TextBox
+            ): boolean => {
+              const maxHeight = Math.max(previousBox.h, currentBox.h);
+
+              if (isSameLine(previousBox, currentBox)) {
+                const horizontalGap = Math.max(
+                  0,
+                  currentBox.left - previousBox.right,
+                  previousBox.left - currentBox.right
+                );
+                // Spaces may be included in `str`, but not in `width`.
+                // In this case, the geometric spacing is not empty.
+                const hasInlineWhitespace = hasInlineWhitespaceBetween(previousItem, currentItem);
+
+                return !hasInlineWhitespace && horizontalGap > maxHeight * 1.5;
+              }
+
+              const horizontalOverlap = Math.min(chain.right, currentBox.right) - Math.max(chain.left, currentBox.left);
+              const verticalGap =
+                currentBox.bottom >= chain.top
+                  ? currentBox.bottom - chain.top
+                  : currentBox.top <= chain.bottom
+                    ? chain.bottom - currentBox.top
+                    : 0;
+              // A wide line in a clearly larger font above a smaller, narrower one is a title above a cell, not a wrapped line.
+              const isTitleOverSmallerText =
+                previousBox.h >= currentBox.h * 1.25 &&
+                previousBox.right - previousBox.left > currentBox.right - currentBox.left;
+
+              return (
+                horizontalOverlap < 0 ||
+                verticalGap > maxHeight * 1.25 ||
+                isTitleOverSmallerText ||
+                areStaleItemsOnSeparateRows(previousItem, currentItem)
+              );
             };
 
-            let chain = null; // combined bounding box of fragments with the last boundary hasEOT
+
+            let chain: TextBox | null = null;// combined bounding box of fragments with the last boundary hasEOT
+
+            // The last plain fragment before a run of blank items and the chain that ended on it.
+            let bridge: { index: number; chain: TextBox } | null = null;
 
             for (let index = 1; index < tableContentItems.length; index++) {
               const previousItem = tableContentItems[index - 1];
               const currentItem = tableContentItems[index];
 
-              if (!isPlainHorizontalText(previousItem) || !isPlainHorizontalText(currentItem)) {
+              if (isBlankText(currentItem)) {
+                if (isPlainHorizontalText(previousItem)) {
+                  bridge = { index: index - 1, chain: chain || getTextBox(previousItem) };
+                }
+
                 chain = null;
                 continue;
               }
 
-              const previousBox = getBox(previousItem);
-              const currentBox = getBox(currentItem);
+              if (!isPlainHorizontalText(currentItem)) {
+                bridge = null;
+                chain = null;
+                continue;
+              }
+
+              if (isBlankText(previousItem)) {
+                // The pair "fragment, blank items, fragment" is judged by the same geometry as a direct pair.
+                if (bridge) {
+                  const run = tableContentItems.slice(bridge.index, index);
+                  const anchorItem = run[0];
+
+                  if (!run.some((item: any) => item.hasEOT)) {
+                    const anchorBox = getTextBox(anchorItem);
+                    const currentBox = getTextBox(currentItem);
+
+                    if (isSeparateCell(anchorItem, currentItem, anchorBox, currentBox, bridge.chain)) {
+                      previousItem.hasEOT = true;
+                      DEBUG_LOG &&
+                        console.error('[BLANK-BRIDGED CELL SPLIT]', {
+                          before: String(anchorItem.str).trim(),
+                          after: String(currentItem.str).trim(),
+                        });
+                    } else if (isNextLine(anchorBox, currentBox) && !run.some((item: any) => item.hasEOL)) {
+                      previousItem.hasEOL = true;
+                      DEBUG_LOG &&
+                        console.error('[LINE BREAK BETWEEN FRAGMENTS]', {
+                          before: String(anchorItem.str).trim(),
+                          after: String(currentItem.str).trim(),
+                        });
+                    }
+                  }
+                }
+
+                bridge = null;
+                chain = null;
+                continue;
+              }
+
+              if (!isPlainHorizontalText(previousItem)) {
+                bridge = null;
+                chain = null;
+                continue;
+              }
+
+              bridge = null;
+
+              const previousBox = getTextBox(previousItem);
+              const currentBox = getTextBox(currentItem);
 
               if (previousItem.hasEOT) {
                 chain = { ...currentBox };
@@ -4829,93 +5178,75 @@ export function init({
                 chain = { ...previousBox };
               }
 
-              const maxHeight = Math.max(previousBox.h, currentBox.h);
-              const sameLine =
-                Math.abs(currentBox.bottom - previousBox.bottom) <=
-                Math.max(Math.min(previousBox.h, currentBox.h) * 0.6, 2);
-
-              let isSeparateCell;
-
-              if (sameLine) {
-                const horizontalGap = Math.max(
-                  0,
-                  currentBox.left - previousBox.right,
-                  previousBox.left - currentBox.right
-                );
-
-                // Spaces may be included in `str`, but not in `width`.
-                // In this case, the geometric spacing is not empty.
-                const hasInlineWhitespace =
-                  /[^\S\r\n]$/u.test(previousItem.str || '') ||
-                  /^[^\S\r\n]/u.test(currentItem.str || '');
-
-                isSeparateCell =
-                  !hasInlineWhitespace &&
-                  horizontalGap > maxHeight * 1.5;
-              } else {
-                const horizontalOverlap = Math.min(chain.right, currentBox.right) - Math.max(chain.left, currentBox.left);
-                const verticalGap =
-                  currentBox.bottom >= chain.top ? currentBox.bottom - chain.top : currentBox.top <= chain.bottom ? chain.bottom - currentBox.top : 0;
-
-                // A wide line in a clearly larger font above a smaller, narrower one is a title above a cell, not a wrapped line.
-                const isTitleOverSmallerText =
-                  previousBox.h >= currentBox.h * 1.25 &&
-                  previousBox.right - previousBox.left > currentBox.right - currentBox.left;
-
-                isSeparateCell =
-                  horizontalOverlap < 0 ||
-                  verticalGap > maxHeight * 1.25 ||
-                  isTitleOverSmallerText ||
-                  areStaleItemsOnSeparateRows(previousItem, currentItem);
-              }
-
-              if (isSeparateCell) {
+              if (isSeparateCell(previousItem, currentItem, previousBox, currentBox, chain)) {
                 previousItem.hasEOT = true;
                 chain = { ...currentBox };
-              } else {
-                chain = {
-                  left: Math.min(chain.left, currentBox.left),
-                  right: Math.max(chain.right, currentBox.right),
-                  bottom: Math.min(chain.bottom, currentBox.bottom),
-                  top: Math.max(chain.top, currentBox.top),
-                  h: maxHeight
-                };
+                continue;
               }
+
+              // Fragments of one cell on different lines must not be glued into one line,
+              // whatever their fonts are.
+              if (isNextLine(previousBox, currentBox) && !previousItem.hasEOL) {
+                previousItem.hasEOL = true;
+                DEBUG_LOG &&
+                  console.error('[LINE BREAK BETWEEN FRAGMENTS]', {
+                    before: String(previousItem.str).trim(),
+                    after: String(currentItem.str).trim(),
+                  });
+              }
+
+              chain = extendChain(chain, currentBox, Math.max(previousBox.h, currentBox.h));
             }
           }
 
-          function getSymbolsBetween(
-            relatedStr: string,
-            prevStr: string,
-            curStr: string
-          ): string {
+
+          function getSymbolsBetween(relatedStr: string, prevStr: string, curStr: string): string | null {
             if (!relatedStr || !prevStr || !curStr) {
-              return '';
+              return null;
             }
 
             const prevIndex = relatedStr.indexOf(prevStr);
 
             if (prevIndex === -1) {
-              return '';
+              return null;
             }
 
             const prevEnd = prevIndex + prevStr.length;
-
             // Spaces at the boundaries of a preliminary fragment are not
             // necessarily present in the related text item.
             const curContent = curStr.trim();
 
             if (!curContent) {
-              return '';
+              return null;
             }
 
             const curIndex = relatedStr.indexOf(curContent, prevEnd);
 
             if (curIndex === -1) {
-              return '';
+              return null;
             }
 
             return relatedStr.slice(prevEnd, curIndex);
+          }
+
+          /**
+           * Joins text fragments cut from one PDF.js text item. A word space is inserted
+           * unless the PDF.js text proves that the fragments were adjacent, otherwise
+           * "10/10/201" + "2" turns into "10/10/201 2". Without a source text the previous
+           * behaviour (always a space) is kept.
+           */
+          function joinFragmentTexts(parts: string[], sourceText?: string): string {
+            return parts
+              .filter((part) => part.trim().length)
+              .reduce((joined, part, index, textParts) => {
+                if (index === 0) {
+                  return part;
+                }
+
+                const between = getSymbolsBetween(sourceText || '', textParts[index - 1], part);
+
+                return `${joined}${between === '' ? '' : ' '}${part}`;
+              }, '');
           }
 
           function updateChars(options) {
@@ -4990,6 +5321,7 @@ export function init({
             const MAX_ITEMS = 6000;
             const ROW_TOLERANCE = 1.5;
             const MAX_CANDIDATES = 3000;
+            const ROW_PAD_PITCHES = 0.5;
             pageColumnBorders = [];
 
             if (!items?.length || items.length > MAX_ITEMS) {
@@ -5149,7 +5481,7 @@ export function init({
               }
             }
 
-            const starts: Array<{ x: number; yFrom: number; yTo: number }> = [];
+            const starts: Array<{ x: number; yFrom: number; yTo: number; yPad: number }> = [];
             for (const cluster of clusters) {
               if (cluster.rows.size < MIN_ROWS) continue;
               const xs = [...cluster.xs].sort((a, b) => a - b);
@@ -5175,18 +5507,25 @@ export function init({
               const ratio = cluster.rows.size / Math.max(cluster.rows.size + conflictingRows.length, 1);
 
               if (ratio >= MIN_RATIO) {
-                starts.push({
-                  x: center,
-                  yFrom: Math.min(...cluster.ys),
-                  yTo: Math.max(...cluster.ys),
-                });
+                const yFrom = Math.min(...cluster.ys);
+                const yTo = Math.max(...cluster.ys);
+                const rowPitch = (yTo - yFrom) / Math.max(cluster.rows.size - 1, 1);
+
+                starts.push({ x: center, yFrom, yTo, yPad: rowPitch * ROW_PAD_PITCHES });
               }
             }
 
             starts.sort((a, b) => a.x - b.x);
             if (!starts.length) return items;
 
-            const isColumnStart = (x: number) => starts.some(start => Math.abs(start.x - x) <= START_TOLERANCE);
+            // A column start is set by the rows that share it, so it holds only next to those rows:
+            // a title that happens to begin at the same x far above them is not a cell of that column.
+            const isColumnStart = (x: number, y?: number): boolean =>
+              starts.some(
+                (start) =>
+                  Math.abs(start.x - x) <= START_TOLERANCE &&
+                  (!Number.isFinite(y) || (y! >= start.yFrom - start.yPad && y! <= start.yTo + start.yPad))
+              );
 
             const result: any[] = [];
             for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
@@ -5200,7 +5539,7 @@ export function init({
 
               const cutMap = new Map<number, number>();// sourceIndex -> geometric X
               for (const boundary of info.innerStarts) {
-                if (isColumnStart(boundary.x)) {
+                if (isColumnStart(boundary.x, boundary.y)) {
                   cutMap.set(boundary.sourceIndex, boundary.x);
                 }
               }
@@ -5221,7 +5560,7 @@ export function init({
                 if (space.glyph.isLineBreak || space.glyph.unicode === '\n') {
                   continue;
                 }
-                if (!isColumnStart(current.glyph.x)) {
+                if (!isColumnStart(current.glyph.x, current.glyph.y)) {
                   continue;
                 }
                 if (
@@ -5246,7 +5585,7 @@ export function init({
                 const previousLine = info.lines[lineIndex - 1];
                 if (
                   line.startGlyphIndex > 0 &&
-                  isColumnStart(line.left) &&
+                  isColumnStart(line.left, line.baseline) &&
                   Math.abs(line.left - previousLine.left) > START_TOLERANCE
                 ) {
                   const ref = info.glyphs[line.startGlyphIndex];
@@ -5335,7 +5674,7 @@ export function init({
               if (
                 sameLine &&
                 previousExtent.right <= currentExtent.left + START_TOLERANCE &&
-                isColumnStart(currentExtent.left)
+                isColumnStart(currentExtent.left, current.transform[5])
               ) {
                 previous.hasEOT = true;
               }
@@ -5377,6 +5716,139 @@ export function init({
               .filter((border, index) => index > 0 || border.hasContentOnTheLeft)
               .map(({ x, yFrom, yTo }) => ({ x, yFrom, yTo }));
             return result;
+          }
+
+          function splitItemsAtVerticalRules(items: any[]): any[] {
+            const bandRectangles = rectangles.filter(
+              (rect: any) => rect?.fillColor && isVisibleVector(rect) && rect.width > 0 && rect.height > 0,
+            );
+            const rules = edges.filter(
+              (edge: any) =>
+                [edge.x, edge.y, edge.width, edge.height].every(Number.isFinite) &&
+                isVisibleVector(edge) &&
+                edge.width < lineMaxWidth * 2 &&
+                edge.height > lineMaxWidth &&
+                !isFillBandRemnant(edge, bandRectangles),
+            );
+            if (!rules.length) {
+              return items;
+            }
+
+            const isWhitespaceGlyph = (glyph: any): boolean =>
+              !!glyph && typeof glyph === 'object' && typeof glyph.unicode === 'string' && !glyph.unicode.trim();
+
+            const isVisibleGlyph = (glyph: any): boolean =>
+              !!glyph &&
+              typeof glyph === 'object' &&
+              typeof glyph.unicode === 'string' &&
+              glyph.unicode.trim().length > 0 &&
+              Number.isFinite(glyph.x) &&
+              Number.isFinite(glyph.charWidth);
+
+            /** Indexes of the glyphs that start a new cell: a rule passes strictly between them and the previous glyph. */
+            const findCutIndexes = (item: any): number[] => {
+              const cuts: number[] = [];
+              const height = Math.max(Math.abs(item.transform[3]) || item.height || 1, 1);
+              const baselineTolerance = Math.max(height * 0.15, 0.3);
+              let previous: any = null;
+
+              item.chars.forEach((glyph: any, index: number) => {
+                if (!isVisibleGlyph(glyph)) {
+                  return;
+                }
+
+                const isSameLine =
+                  !!previous &&
+                  Number.isFinite(previous.y) &&
+                  Number.isFinite(glyph.y) &&
+                  Math.abs(previous.y - glyph.y) <= baselineTolerance;
+
+                if (isSameLine) {
+                  // The border between two cells is defined by where glyphs START: text that
+                  // overflows its cell (clipped by the cell border) overlaps the rule with
+                  // the end of its last glyph, so the advance width must not be used here.
+                  const previousOrigin = previous.x;
+                  const glyphOrigin = glyph.x;
+
+                  const isCrossedByRule = rules.some((rule: any) => {
+                    const center = rule.x + rule.width / 2;
+                    return (
+                      center > previousOrigin &&
+                      center < glyphOrigin &&
+                      glyph.y >= rule.y - lineMaxWidth &&
+                      glyph.y <= rule.y + rule.height + lineMaxWidth
+                    );
+                  });
+
+                  if (isCrossedByRule) {
+                    cuts.push(index);
+                  }
+                }
+
+                previous = glyph;
+              });
+
+              return cuts;
+            };
+
+            const buildPieces = (item: any, cuts: number[]): any[] => {
+              const bounds = [0, ...cuts, item.chars.length];
+              const pieces: any[] = [];
+
+              for (let index = 0; index < bounds.length - 1; index++) {
+                const isFirst = index === 0;
+                const isLast = index === bounds.length - 2;
+                let chars = item.chars.slice(bounds[index], bounds[index + 1]);
+
+                // The whitespace of the gap belongs to neither neighbour.
+                while (!isFirst && chars.length && isWhitespaceGlyph(chars[0])) {
+                  chars = chars.slice(1);
+                }
+                while (!isLast && chars.length && isWhitespaceGlyph(chars[chars.length - 1])) {
+                  chars = chars.slice(0, -1);
+                }
+
+                const solid = chars.filter((glyph: any) => isVisibleGlyph(glyph) && Number.isFinite(glyph.y));
+                if (!solid.length) {
+                  continue;
+                }
+
+                const left = Math.min(...solid.map((glyph: any) => glyph.x));
+                const right = Math.max(...solid.map((glyph: any) => glyph.x + glyph.charWidth));
+                pieces.push({
+                  ...item,
+                  chars,
+                  str: chars.map((glyph: any) => (glyph && typeof glyph === 'object' ? glyph.unicode || '' : '')).join(''),
+                  width: Math.max(0, right - left),
+                  transform: [item.transform[0], item.transform[1], item.transform[2], item.transform[3], solid[0].x, solid[0].y],
+                  hasEOT: isLast ? item.hasEOT : true,
+                  hasEOL: isLast ? item.hasEOL : false,
+                });
+              }
+
+              return pieces;
+            };
+
+            return items.flatMap((item: any) => {
+              const isSplittable =
+                !!item?.transform &&
+                !item.imageName &&
+                Array.isArray(item.chars) &&
+                item.chars.length > 1 &&
+                isHorizontalText(item) &&
+                !/\n/.test(String(item.str || '').trim());
+              if (!isSplittable) {
+                return [item];
+              }
+
+              const cuts = findCutIndexes(item);
+              if (!cuts.length) {
+                return [item];
+              }
+
+              DEBUG_LOG && console.error('[ITEM SPLIT BY RULE]', { text: String(item.str).trim(), cuts: cuts.length });
+              return buildPieces(item, cuts);
+            });
           }
 
           function clearChars(options) {
@@ -5614,9 +6086,12 @@ export function init({
                   }, 0) || 0;
                 }
 
-
+                // A blank item with a line break normally ends the line of the block it follows. After the end of a
+                // cell (hasEOT) there is no such block: a blank item with a break that does not end the cell is the
+                // first, empty line of the next cell and has to open it.
+                const opensNextCell = hasEOT && item.hasEOL && !item.hasEOT;
                 //Remove unnecessary spaces
-                if (!item.imageName && !item.str?.trim() && (item.hasEOL || item.hasEOT)) {
+                if (!opensNextCell && !item.imageName && !item.str?.trim() && (item.hasEOL || item.hasEOT)) {
                   if (item.hasEOL && lastItem) {
                     lastItem.hasEOL = true;
                     updateChars({ item: lastItem, lineBreakNeeded: lastItem.hasEOL, spaceNeeded: false });
@@ -5931,8 +6406,22 @@ export function init({
            * bit-identical y values cannot be expected. Without it every fragment boundary became a line break.
            */
           function isSameBaseline(first: any, second: any, textHeight: number): boolean {
-            const tolerance = Math.max(0.05, textHeight * 0.5);
-            return Math.abs(first.transform[5] - second.transform[5]) <= tolerance;
+            const getFragmentHeight = (item: any): number => Math.abs(item?.transform?.[3]) || item?.height || 0;
+
+            // The shift is measured across the reading direction, so rotated text is judged like horizontal text.
+            const distance = getTextLineDistance(first, second);
+
+            // A super- or subscript may be shifted by up to ~0.6 of the height of the text it belongs to,
+            // while the next real line is at least one font size away.
+            const referenceHeight = Math.max(textHeight, getFragmentHeight(first), getFragmentHeight(second));
+            const tolerance = Math.max(0.05, referenceHeight * 0.6);
+
+            DEBUG_LOG &&
+              distance > Math.max(0.05, textHeight * 0.5) &&
+              distance <= tolerance &&
+              console.error('[SAME BASELINE: SHIFTED FRAGMENT]', { distance: +distance.toFixed(2), tolerance: +tolerance.toFixed(2) });
+
+            return distance <= tolerance;
           }
 
           // Numeric cell of a data row: decimals/thousands ("5,664"), a Japanese negative ("△747")
@@ -6426,9 +6915,25 @@ export function init({
                       dividerXs.add(Math.round(center));
                     }
                   }
-                  rowHasColumnRules = dividerXs.size >= 3;
+                  // A table drawn with horizontal rules only has no column dividers. A first row of several cells
+                  // that a rule closes above and below it is as much a table row as one split by vertical rules.
+                  const HEADER_ROW_RULE_COVERAGE = 0.8;
+                  const isRuleAt = (y: number): boolean =>
+                    getHorizontalRuleCoverage(edges || [], y, rowLeft, rowRight) >= HEADER_ROW_RULE_COVERAGE;
+                  const isSeparatorAt = (y: number): boolean =>
+                    (separatorRows || []).some((separator: number) => Math.abs(separator - y) < 0.01);
+
+                  // A first row of several cells that is closed above and below is as much a table row as one split
+                  // by vertical rules. A boundary drawn by the extractor itself (a title line cut off from the
+                  // sub-header line under it) closes the row as well, but at least one boundary has to be a real rule.
+                  const closingBoundaries = [range[0], range[1]];
+                  const isClosedByRules =
+                    closingBoundaries.every((y: number) => isRuleAt(y) || isSeparatorAt(y)) &&
+                    closingBoundaries.some(isRuleAt);
+
+                  rowHasColumnRules = dividerXs.size >= 3 || isClosedByRules;
                 }
-                                                            
+
                 if (
                   textBlocks?.length &&
                   !columnsSignalHeaderEnded &&
@@ -6680,7 +7185,7 @@ export function init({
                     if (hasColsInfo && rowOccupiedCols) {
                       rowOccupiedCols.forEach(c => cumulativeOccupiedCols.add(c));
                     }
-                  } 
+                  }
 
                   //old:headersCombo.push({ rangeStr, textBlocks, isHeader });//BUG 06-sales-order
                 } else {
@@ -7470,6 +7975,19 @@ export function init({
             const bottomReach = Math.max(1.5, (group.borderSize || 0.57) * 3);
             let realEdges = (group.edges || []).filter(e => isVisibleVector(e) && !e['_isFakeLine']);
 
+            DEBUG_LOG &&
+              console.error('[TRIM TRAILING INPUT]', {
+                rows: sortedRows.length,
+                bottom: +lastRowY.toFixed(3),
+                fullColsCount,
+                realVerticalRules: realEdges.filter(
+                  (edge: any) => edge.width < lineMaxWidth * 2 && edge.height > lineMaxWidth
+                ).length,
+                realHorizontalRules: realEdges.filter(
+                  (edge: any) => edge.height < lineMaxWidth && edge.width > lineMaxWidth
+                ).length,
+              });
+
             function analyzeRange(topY: number, bottomY: number) {
               const isTableBottom = Math.abs(bottomY - lastRowY) < 0.01;
               const bottomTolerance = isTableBottom ? bottomReach : 1;
@@ -7533,6 +8051,18 @@ export function init({
                   edgesInRange.length === 0 ||
                   (usedCols.size > 0 && usedCols.size < fullColsCount * 0.6)
                 );
+              // 2) в цикле по диапазонам: после вычисления unsupported, до `if (!unsupported)`
+              DEBUG_LOG &&
+                i >= sortedRows.length - 8 &&
+                console.error('[TRIM TRAILING RANGE]', {
+                  top: +sortedRows[i].toFixed(3),
+                  bottom: +sortedRows[i + 1].toFixed(3),
+                  textBlocks: textBlocks.length,
+                  usedCols: usedCols.size,
+                  fullColsCount,
+                  edgesInRange: edgesInRange.length,
+                  unsupported,
+                });
               if (!unsupported) { cutIndex = -1; continue; }
               if (cutIndex === -1) cutIndex = i;
             }
@@ -7551,11 +8081,14 @@ export function init({
                   edgesInRange.length === 0 ||
                   (usedCols.size > 0 && usedCols.size < fullColsCount * 0.6)
                 );
+
               if (!unsupported) { tailIsUnbroken = false; break; }
             }
             if (!tailIsUnbroken || cutIndex < 2) return group; // we don’t cut if it’s not the tail or almost the entire table
 
             let cutoffY = sortedRows[cutIndex];
+
+            DEBUG_LOG && console.error('[TRIM TRAILING CUT]', { cutoffY: +cutoffY.toFixed(3), cutIndex });
             group.rows = group.rows.filter(y => y >= cutoffY);
             group.coordinates = (group.coordinates || []).filter(c => c.y >= cutoffY - 1);
             group.edges = (group.edges || []).filter(e => e.y >= cutoffY - 1);
@@ -7749,6 +8282,549 @@ export function init({
             return result;
           }
 
+
+          /**
+           * Returns the index of the column the block starts in, or -1.
+           * Mirrors the column lookup of extractTableData: a block that starts a hair before
+           * a border belongs to the column on the right of it.
+           */
+          function getBlockColumnIndex(cols: number[], x: number): number {
+            const SNAP_TOLERANCE = 1.5;
+
+            for (let index = 0; index < cols.length - 1; index++) {
+              const left = index === 0 ? cols[0] - SNAP_TOLERANCE : cols[index];
+
+              if (x < left || x >= cols[index + 1]) {
+                continue;
+              }
+
+              const hasNextColumn = index + 1 < cols.length - 1;
+
+              return hasNextColumn && cols[index + 1] - x <= SNAP_TOLERANCE ? index + 1 : index;
+            }
+
+            return -1;
+          }
+
+          /** Cell texts of one row of blocks: one item per column, stacked blocks joined with a line break. */
+          function getRowCellTexts(blocks: any[], cols: number[]): string[] {
+            const cells: string[][] = Array.from({ length: cols.length - 1 }, (): string[] => []);
+
+            [...blocks]
+              .sort((first: any, second: any) => second.y - first.y || first.x - second.x)
+              .forEach((block: any) => {
+                const column = getBlockColumnIndex(cols, block.x);
+
+                if (column >= 0) {
+                  cells[column].push(String(block.str || ''));
+                }
+              });
+
+            return cells.map(parts => parts.join('\n'));
+          }
+
+          /** Texts of the blocks grouped by column; blocks listed in excludedIndexes are skipped. */
+          function getColumnTexts(blocks: any[], cols: number[], excludedIndexes: Set<any>): string[][] {
+            const columns: string[][] = Array.from({ length: cols.length - 1 }, (): string[] => []);
+
+            (blocks || []).forEach((block: any) => {
+              const isText = !!block?.str?.trim() && !block.images?.length && Number.isFinite(block.x);
+
+              if (!isText || excludedIndexes.has(block.index)) {
+                return;
+              }
+
+              const column = getBlockColumnIndex(cols, block.x);
+
+              if (column >= 0) {
+                columns[column].push(block.str);
+              }
+            });
+
+            return columns;
+          }
+
+          /**
+           * Some documents draw the header as a separate box floating above the table: a gap
+           * (sometimes with a frame of its own) separates it from the first row. Such a header is
+           * not clustered with the body, so the first row of the body is mistaken for the header.
+           *
+           * The step acts only when both conditions hold:
+           *  1. every row currently recognised as the header has the same cell formats as the rows
+           *     below it, i.e. the "header" is in fact the body (see isRowMatchingColumnFormats);
+           *  2. right above the table there is a free band of text whose cells line up with the
+           *     table columns and do not look like the body, i.e. a real header.
+           *
+           * The band becomes the only header row. The gap between the band and the body is absorbed
+           * by that row, and the first body row returns to the body.
+           */
+          function attachDetachedHeaderRow(group: any, pageGroup: any, allGroups: any[], lineMaxWidth: number): any {
+            const MAX_DISTANCE_IN_LINES = 3; // table top -> nearest header text
+            const MAX_LINE_GAP_IN_LINES = 1.5; // gap between blocks of the header band
+            const MIN_COLUMN_SHARE = 0.8; // share of the body columns the band must cover
+            const RULE_MIN_COVERAGE = 0.85; // share of the table width a rule must span to count
+            const RULE_REACH_IN_LINES = 2; // how far above the text the top rule may be
+            const AXIS_TOLERANCE = 1.5;
+
+            const headerRowBlocks = Object.values(group?.headerRows || {}).filter(Array.isArray) as any[][];
+
+            if (
+              group?.isPanelTable ||
+              !headerRowBlocks.length ||
+              !pageGroup?.coordinates?.length ||
+              !group?.rows?.length ||
+              !group?.cols?.length
+            ) {
+              return group;
+            }
+
+            const cols = [...group.cols].sort((a: number, b: number) => a - b);
+
+            if (cols.length < 3) {
+              return group;
+            }
+
+            // 1. The recognised header must be made of body rows.
+            const headerIndexes = new Set(headerRowBlocks.flat().map((block: any) => block?.index));
+            const bodyColumns = getColumnTexts(group.coordinates, cols, headerIndexes);
+            const isHeaderMadeOfBody = headerRowBlocks.every(blocks =>
+              isRowMatchingColumnFormats(getRowCellTexts(blocks, cols), bodyColumns)
+            );
+
+            if (!isHeaderMadeOfBody) {
+              return group;
+            }
+
+            const reject = (reason: string, details: Record<string, unknown> = {}): any => {
+              DEBUG_LOG && console.error('[DETACHED HEADER REJECTED]', reason, details);
+
+              return group;
+            };
+
+            const tableTop = Math.max(...group.rows);
+            const tableLeft = cols[0];
+            const tableRight = cols[cols.length - 1];
+            const tableWidth = tableRight - tableLeft;
+            const textHeight =
+              +findMod(
+                (group.coordinates || []).filter((block: any) => block?.str?.trim()).map((block: any) => block.height)
+              ) || 0;
+
+            if (!(tableWidth > 0) || !(textHeight > 0)) {
+              return reject('table has no size', { tableWidth, textHeight });
+            }
+
+            // 2. Find the free band of text right above the table.
+            const claimedByOthers = new Set<any>();
+
+            allGroups.forEach((other: any) => {
+              if (other !== group) {
+                (other.coordinates || []).forEach((block: any) => claimedByOthers.add(block.index));
+              }
+            });
+
+            const candidates = pageGroup.coordinates
+              .filter((block: any) => {
+                const hasText = !!block?.str?.trim() && !block.images?.length;
+                const hasBox = [block?.x, block?.y, block?.width, block?.height].every(Number.isFinite);
+
+                if (!hasText || !hasBox || !isHorizontalText(block)) {
+                  return false;
+                }
+
+                if (claimedByOthers.has(block.index) || headerIndexes.has(block.index)) {
+                  return false;
+                }
+
+                const centerX = block.x + block.width / 2;
+
+                return (
+                  block.y >= tableTop - AXIS_TOLERANCE &&
+                  centerX >= tableLeft - AXIS_TOLERANCE &&
+                  centerX <= tableRight + AXIS_TOLERANCE
+                );
+              })
+              .sort((first: any, second: any) => first.y - second.y);
+
+            const band: any[] = [];
+            let bandBottom = Infinity;
+            let bandTop = tableTop;
+
+            for (const block of candidates) {
+              const maxGap = (band.length ? MAX_LINE_GAP_IN_LINES : MAX_DISTANCE_IN_LINES) * textHeight;
+
+              if (block.y - bandTop > maxGap) {
+                break;
+              }
+
+              band.push(block);
+              bandBottom = Math.min(bandBottom, block.y);
+              bandTop = Math.max(bandTop, block.y + block.height);
+            }
+
+            if (band.length < 2) {
+              return reject('no text band above the table', { blocksInBand: band.length });
+            }
+
+            // The band must line up with the table columns.
+            const bandColumns = band.map((block: any) => getBlockColumnIndex(cols, block.x));
+
+            if (bandColumns.includes(-1)) {
+              return reject('band block starts outside of the table columns');
+            }
+
+            const innerBorders = cols.slice(1, -1);
+            const crossesColumnBorder = band.some((block: any) =>
+              innerBorders.some(
+                border => block.x < border - AXIS_TOLERANCE && block.x + block.width > border + AXIS_TOLERANCE
+              )
+            );
+
+            if (crossesColumnBorder) {
+              return reject('band block crosses a column border');
+            }
+
+            const occupiedColumns = new Set<number>();
+
+            (group.coordinates || []).forEach((block: any) => {
+              if (block?.str?.trim() && Number.isFinite(block.x)) {
+                const column = getBlockColumnIndex(cols, block.x);
+
+                if (column >= 0) {
+                  occupiedColumns.add(column);
+                }
+              }
+            });
+
+            const coveredColumns = new Set(bandColumns.filter(column => occupiedColumns.has(column)));
+            const requiredColumns = Math.max(2, Math.ceil(occupiedColumns.size * MIN_COLUMN_SHARE));
+
+            if (coveredColumns.size < requiredColumns) {
+              return reject('band covers too few table columns', {
+                covered: coveredColumns.size,
+                required: requiredColumns,
+              });
+            }
+
+            // Wide horizontal rules of the page, clustered by their axis.
+            const ruleClusters: Array<{ center: number; y: number; intervals: Array<[number, number]> }> = [];
+
+            (pageGroup.edges || []).forEach((edge: any) => {
+              const isHorizontalRule =
+                isVisibleVector(edge) && !edge['_isFakeLine'] && edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+              const from = Math.max(edge.x, tableLeft);
+              const to = Math.min(edge.x + edge.width, tableRight);
+
+              if (!isHorizontalRule || !(to > from)) {
+                return;
+              }
+
+              const center = edge.y + edge.height / 2;
+              let cluster = ruleClusters.find(item => Math.abs(item.center - center) <= AXIS_TOLERANCE);
+
+              if (!cluster) {
+                cluster = { center, y: edge.y, intervals: [] };
+                ruleClusters.push(cluster);
+              }
+
+              cluster.y = Math.min(cluster.y, edge.y);
+              cluster.intervals.push([from, to]);
+            });
+
+            const wideRules = ruleClusters.filter(rule => getCoveredLength(rule.intervals) >= tableWidth * RULE_MIN_COVERAGE);
+            const margin = textHeight * 0.5;
+
+            // A rule between the lines of the band means a multi-level header: not supported here.
+            if (wideRules.some(rule => rule.center > bandBottom + margin && rule.center < bandTop - margin)) {
+              return reject('band is split by a rule (multi-level header)');
+            }
+
+            // A real header must not look like the body.
+            const bandCells = getRowCellTexts(band, cols);
+
+            if (isRowMatchingColumnFormats(bandCells, getColumnTexts(group.coordinates, cols, new Set()))) {
+              return reject('band looks like body rows', { cells: bandCells });
+            }
+
+            // 3. Attach the band as the only header row.
+            const topRule = wideRules
+              .filter(rule => rule.center >= bandTop - margin && rule.center <= bandTop + textHeight * RULE_REACH_IN_LINES)
+              .sort((first, second) => first.center - second.center)[0];
+            const newTop = topRule ? topRule.y : bandTop;
+
+            const isInsideZone = (item: any): boolean =>
+              [item.x, item.y, item.width, item.height].every(Number.isFinite) &&
+              item.y >= tableTop - AXIS_TOLERANCE &&
+              item.y + item.height <= newTop + AXIS_TOLERANCE &&
+              item.x + item.width >= tableLeft - AXIS_TOLERANCE &&
+              item.x <= tableRight + AXIS_TOLERANCE;
+            const geometryKeys = ['x', 'y', 'width', 'height'];
+
+            group.rows = [...new Set([...group.rows, newTop])].sort((a: number, b: number) => a - b);
+            group.y = [Math.min(...group.rows), Math.max(...group.rows)];
+
+            if (topRule) {
+              group.edgesRows = [...new Set([...(group.edgesRows || []), topRule.y])].sort((a: number, b: number) => a - b);
+            }
+
+            group.edges = uniqueArr([...(group.edges || []), ...(pageGroup.edges || []).filter(isInsideZone)], geometryKeys);
+            group.rectangles = uniqueArr(
+              [...(group.rectangles || []), ...(pageGroup.rectangles || []).filter(isInsideZone)],
+              geometryKeys
+            );
+            group.rectanglesEdges = uniqueArr(
+              [...(group.rectanglesEdges || []), ...(pageGroup.rectanglesEdges || []).filter(isInsideZone)],
+              geometryKeys
+            );
+            group.coordinates = uniqueArr([...(group.coordinates || []), ...band], geometryKeys);
+            group.headerRows = { [`${newTop}-${tableTop}`]: band };
+
+            DEBUG_LOG &&
+              console.error('[DETACHED HEADER]', {
+                cells: bandCells.map(cell => cell.replace(/\s+/g, ' ').trim()),
+                top: +newTop.toFixed(2),
+                bottom: +tableTop.toFixed(2),
+                topRule: !!topRule,
+              });
+
+            return group;
+          }
+
+          /**
+ * A ruled grid can fall apart into two groups when one of its columns has full-height vertical
+ * rules on both sides but no horizontal rules: groups are built from touching edges, so the left
+ * and the right part never meet, and the text of the column between them is dropped as "outside the ruled box".
+ *
+ * Two groups are parts of one grid when they have the same rows, their facing sides are closed
+ * by full-height vertical rules, and the gap between them is not wider than a column of the grid.
+ */
+          function mergeGroupsAcrossRuleGaps(groups: any[], pageGroup: any, lineMaxWidth: number): any[] {
+            const result = [...groups];
+
+            for (let attempt = 0; attempt < groups.length; attempt++) {
+              const ordered = [...result].sort((first, second) => (first?.x?.[0] ?? 0) - (second?.x?.[0] ?? 0));
+              let mergedPair: any[] | null = null;
+
+              for (let leftIndex = 0; leftIndex < ordered.length && !mergedPair; leftIndex++) {
+                for (let rightIndex = leftIndex + 1; rightIndex < ordered.length && !mergedPair; rightIndex++) {
+                  if (absorbAcrossRuleGap(ordered[leftIndex], ordered[rightIndex], result, pageGroup, lineMaxWidth)) {
+                    mergedPair = [ordered[leftIndex], ordered[rightIndex]];
+                  }
+                }
+              }
+
+              if (!mergedPair) {
+                break;
+              }
+
+              result.splice(result.indexOf(mergedPair[1]), 1);
+            }
+
+            return result;
+          }
+
+          function absorbAcrossRuleGap(left: any, right: any, groups: any[], pageGroup: any, lineMaxWidth: number): boolean {
+            const AXIS_TOLERANCE = 1.5;
+            const MIN_RULE_COVERAGE = 0.85;
+            const MAX_GAP_IN_COLUMNS = 1.5;
+
+            const isPlainGrid = (group: any): boolean =>
+              !group?.isPanelTable &&
+              group?.rows?.length > 1 &&
+              group?.cols?.length > 1 &&
+              group?.x?.length === 2 &&
+              group?.y?.length === 2 &&
+              !(group.synthesizedRows || []).length &&
+              !(group.leaderBoundaries || []).length;
+
+            if (!isPlainGrid(left) || !isPlainGrid(right) || !pageGroup?.coordinates?.length) {
+              return false;
+            }
+
+            const sortAscending = (values: number[]): number[] => [...values].sort((first, second) => first - second);
+
+            // 1. Both parts must share the same row grid.
+            const leftRows = sortAscending(left.rows);
+            const rightRows = sortAscending(right.rows);
+            const hasSameRows =
+              leftRows.length === rightRows.length &&
+              leftRows.every((row, index) => Math.abs(row - rightRows[index]) <= AXIS_TOLERANCE);
+            const gapFrom = left.x[1];
+            const gapTo = right.x[0];
+
+            if (!hasSameRows || !(gapTo > gapFrom)) {
+              return false;
+            }
+
+            const bottom = leftRows[0];
+            const top = leftRows[leftRows.length - 1];
+
+            // 2. The gap may be at most as wide as a column of the grid (not two independent tables side by side).
+            const widestColumn = Math.max(
+              ...[left, right].flatMap((group) => {
+                const cols = sortAscending(group.cols);
+
+                return cols.slice(1).map((col, index) => col - cols[index]);
+              })
+            );
+
+            if (gapTo - gapFrom > widestColumn * MAX_GAP_IN_COLUMNS) {
+              return false;
+            }
+
+            // 3. Full-height vertical rules of both parts; the facing sides must be closed by them.
+            const clusters: Array<{ center: number; intervals: Array<[number, number]> }> = [];
+
+            [...(left.edges || []), ...(right.edges || [])].forEach((edge: any) => {
+              const isVerticalRule =
+                [edge?.x, edge?.y, edge?.width, edge?.height].every(Number.isFinite) &&
+                isVisibleVector(edge) &&
+                !edge['_isFakeLine'] &&
+                edge.width < lineMaxWidth &&
+                edge.height > lineMaxWidth;
+
+              if (!isVerticalRule) {
+                return;
+              }
+
+              const center = edge.x + edge.width / 2;
+              let cluster = clusters.find((item) => Math.abs(item.center - center) <= AXIS_TOLERANCE);
+
+              if (!cluster) {
+                cluster = { center, intervals: [] };
+                clusters.push(cluster);
+              }
+
+              cluster.intervals.push([Math.max(edge.y, bottom), Math.min(edge.y + edge.height, top)]);
+            });
+
+            const rules = clusters
+              .filter(
+                (cluster) =>
+                  getCoveredLength(cluster.intervals.filter(([from, to]) => to > from)) >= (top - bottom) * MIN_RULE_COVERAGE
+              )
+              .map((cluster) => cluster.center)
+              .sort((first, second) => first - second);
+            const hasRuleAt = (x: number): boolean => rules.some((rule) => Math.abs(rule - x) <= AXIS_TOLERANCE);
+
+            if (!hasRuleAt(gapFrom) || !hasRuleAt(gapTo)) {
+              return false;
+            }
+
+            // 4. No foreign group inside the gap, and the gap holds text of its own.
+            const isForeign = (group: any): boolean => group !== left && group !== right;
+            const isGapBusy = groups.some(
+              (other) =>
+                isForeign(other) &&
+                other?.x?.length === 2 &&
+                other?.y?.length === 2 &&
+                other.x[1] > gapFrom &&
+                other.x[0] < gapTo &&
+                other.y[1] > bottom &&
+                other.y[0] < top
+            );
+
+            if (isGapBusy) {
+              return false;
+            }
+
+            const claimed = new Set<number>();
+
+            groups.filter(isForeign).forEach((group) => (group.coordinates || []).forEach((block: any) => claimed.add(block.index)));
+
+            const gapBlocks = pageGroup.coordinates.filter((block: any) => {
+              if (!block?.str?.trim?.() || ![block.x, block.y, block.width].every(Number.isFinite) || claimed.has(block.index)) {
+                return false;
+              }
+
+              const centerX = block.x + block.width / 2;
+
+              return centerX > gapFrom - AXIS_TOLERANCE && centerX < gapTo + AXIS_TOLERANCE && block.y > bottom && block.y < top;
+            });
+
+            if (!gapBlocks.length) {
+              return false;
+            }
+
+            // 5. Header bands must be the same in both parts.
+            const parseRange = (key: string): [number, number] | null => {
+              const match = /^(-?\d+(?:\.\d+)?)-(-?\d+(?:\.\d+)?)$/.exec(key);
+
+              return match ? [Number(match[1]), Number(match[2])] : null;
+            };
+            const findMatchingKey = (keys: string[], range: [number, number]): string | undefined =>
+              keys.find((key) => {
+                const other = parseRange(key);
+
+                return !!other && Math.abs(other[0] - range[0]) <= AXIS_TOLERANCE && Math.abs(other[1] - range[1]) <= AXIS_TOLERANCE;
+              });
+            const leftHeaderKeys = Object.keys(left.headerRows || {});
+            const rightHeaderKeys = Object.keys(right.headerRows || {});
+            const hasSameHeaders =
+              leftHeaderKeys.length === rightHeaderKeys.length &&
+              leftHeaderKeys.every((key) => {
+                const range = parseRange(key);
+
+                return !!range && !!findMatchingKey(rightHeaderKeys, range);
+              });
+
+            if (!hasSameHeaders) {
+              return false;
+            }
+
+            const uniqueBlocks = (blocks: any[]): any[] => uniqueArr(blocks, ['x', 'y', 'width', 'height']);
+            const headerRows: Record<string, any[]> = {};
+
+            leftHeaderKeys.forEach((key) => {
+              const range = parseRange(key) as [number, number];
+              const rightKey = findMatchingKey(rightHeaderKeys, range) as string;
+              const headerBottom = Math.min(range[0], range[1]);
+              const headerTop = Math.max(range[0], range[1]);
+              const gapHeaderBlocks = gapBlocks.filter((block: any) => block.y > headerBottom && block.y <= headerTop);
+
+              headerRows[key] = uniqueBlocks([...left.headerRows[key], ...right.headerRows[rightKey], ...gapHeaderBlocks]);
+            });
+
+            // 6. Columns of a fully ruled grid are its full-height vertical rules. This also drops borders
+            //    that were derived from the text start only (for example a phantom column before "Serial No.").
+            const left0 = Math.min(left.x[0], right.x[0]);
+            const right1 = Math.max(left.x[1], right.x[1]);
+            const isGridClosedByRules =
+              rules.length >= 3 &&
+              Math.abs(rules[0] - left0) <= AXIS_TOLERANCE &&
+              Math.abs(rules[rules.length - 1] - right1) <= AXIS_TOLERANCE;
+            const cols = isGridClosedByRules
+              ? rules
+              : sortAscending([...left.cols, ...right.cols]).filter((col, index, all) => index === 0 || col - all[index - 1] > AXIS_TOLERANCE);
+            const mergeSorted = (first?: number[], second?: number[]): number[] =>
+              sortAscending([...new Set([...(first || []), ...(second || [])])]);
+
+            DEBUG_LOG &&
+              console.error('[GROUPS MERGED ACROSS RULE GAP]', {
+                gap: [gapFrom, gapTo],
+                gapBlocks: gapBlocks.length,
+                columns: cols.length - 1,
+              });
+
+            Object.assign(left, {
+              coordinates: uniqueBlocks([...left.coordinates, ...right.coordinates, ...gapBlocks]),
+              edges: uniqueBlocks([...(left.edges || []), ...(right.edges || [])]),
+              rectangles: uniqueBlocks([...(left.rectangles || []), ...(right.rectangles || [])]),
+              rectanglesEdges: uniqueBlocks([...(left.rectanglesEdges || []), ...(right.rectanglesEdges || [])]),
+              edgesRows: mergeSorted(left.edgesRows, right.edgesRows),
+              edgesCols: mergeSorted(left.edgesCols, right.edgesCols),
+              rectanglesRows: mergeSorted(left.rectanglesRows, right.rectanglesRows),
+              rectanglesCols: mergeSorted(left.rectanglesCols, right.rectanglesCols),
+              rows: leftRows,
+              cols,
+              x: [left0, right1],
+              y: [Math.min(left.y[0], right.y[0]), Math.max(left.y[1], right.y[1])],
+              headerRows,
+            });
+
+            return true;
+          }
+
           /**
          * A header row that appears ABOVE the first horizontal line of the table.
          *
@@ -7900,36 +8976,28 @@ export function init({
               return group;
             }
 
+            // Alternative evidence: the columns below repeat one label sequence (TM, M.U$S, TM, M.U$S, ...)
+            // and this line carries exactly one label per repetition, so it is their higher-level header.
+            const labelsRepeatedColumns = isGroupLabelLine(group, line, colsAsc);
+
             // 2. The header covers almost all of the columns in use
             const headerColumns = new Set<number>();
-
             line.forEach((block: any) => {
               const column = getColumn(block);
-
               if (occupiedColumns.has(column)) {
                 headerColumns.add(column);
               }
             });
-
             const requiredColumns = Math.max(2, Math.ceil(occupiedColumns.size * 0.8));
-
-            if (headerColumns.size < requiredColumns) {
+            if (!labelsRepeatedColumns && headerColumns.size < requiredColumns) {
               return group;
             }
-
             // 3. No header block spans multiple columns
-            const columnCenters = [...occupiedColumns].map(
-              (column) => (colsAsc[column] + colsAsc[column + 1]) / 2
-            );
-
+            const columnCenters = [...occupiedColumns].map(column => (colsAsc[column] + colsAsc[column + 1]) / 2);
             const spansSeveralColumns = line.some(
-              (block: any) =>
-                columnCenters.filter(
-                  (center) => center > block.x && center < block.x + block.width
-                ).length >= 2
+              (block: any) => columnCenters.filter(center => center > block.x && center < block.x + block.width).length >= 2,
             );
-
-            if (spansSeveralColumns) {
+            if (!labelsRepeatedColumns && spansSeveralColumns) {
               return group;
             }
 
@@ -7963,6 +9031,16 @@ export function init({
             });
 
             return group;
+          }
+
+          function isGroupLabelLine(group: any, line: any[], colsAsc: number[]): boolean {
+            const headerRowBlocks = Object.values(group?.headerRows || {}).filter(Array.isArray) as any[][];
+            const lineCenters = line.map((block: any) => block.x + block.width / 2);
+
+            return headerRowBlocks.some(blocks => {
+              const run = findRepeatedLabelRun(getRowCellTexts(blocks, colsAsc));
+              return !!run && isOneLabelPerRepetition(run, colsAsc, lineCenters);
+            });
           }
 
           /**
@@ -8157,10 +9235,16 @@ export function init({
             };
 
             let bestY = null;
-            Object.keys(byY).forEach(yKey => {
+            // The top border of a table is the nearest rule above it. A farther rule, however wide, is the
+            // border of something else (here: of the table above). With sparse rows the search window is
+            // very tall, so the nearest rule has to be decided explicitly.
+            const nearestKey = Object.keys(byY).sort((first, second) => +first - +second)[0];
+
+            [nearestKey].forEach((yKey) => {
               let y = +yKey;
               let covered = byY[yKey].reduce((sum, s) => sum + s.width, 0);
               let wideEnough = covered >= groupWidth * 0.85;
+
               if (wideEnough && hasOwnBoundaryEvidence(y)) {
                 if (bestY === null || y < bestY) bestY = y;
               }
@@ -9075,6 +10159,276 @@ export function init({
             return group;
           }
 
+          function splitBandsIntoTextRows(group: any, pageGroup?: any): any {
+            const AXIS_TOLERANCE = 1.5;
+            const MIN_DATA_CELLS = 3;
+            const MIN_LABELLED_DATA_LINES = 2;
+            const MIN_CROSSED_BORDERS = 2;
+            const PARAGRAPH_GAP_RATIO = 1; // a gap wider than a blank line starts a new paragraph
+            const RULE_COVERAGE = 0.8;
+            const TITLE_CENTER_TOLERANCE = 0.1;
+
+            if (!group?.cols?.length || !group?.coordinates?.length) {
+              return group;
+            }
+
+            const cols: number[] = [...group.cols].sort((first: number, second: number) => first - second);
+            const tableLeft = cols[0];
+            const tableRight = cols[cols.length - 1];
+            // Rows drawn as rules: the band between two neighbouring rules is one ruled row.
+            const ruleRows: number[] = [];
+            [...(group.edgesRows || []), ...(group.rectanglesRows || [])]
+              .sort((first: number, second: number) => second - first)
+              .forEach((y: number) => {
+                if (!ruleRows.length || ruleRows[ruleRows.length - 1] - y > AXIS_TOLERANCE) {
+                  ruleRows.push(y);
+                }
+              });
+            // The outer rows of a table can lie on a rule that the group did not keep: a border drawn
+            // per cell with one segment missing is still the border of the last band. It is taken from the page.
+            if (group.rows?.length) {
+              [Math.max(...group.rows), Math.min(...group.rows)].forEach((y: number) => {
+                const isKnown = ruleRows.some((rule: number) => Math.abs(rule - y) <= AXIS_TOLERANCE);
+
+                if (
+                  !isKnown &&
+                  getHorizontalRuleCoverage(pageGroup?.edges || [], y, tableLeft, tableRight) >= RULE_COVERAGE
+                ) {
+                  ruleRows.push(y);
+                }
+              });
+
+              ruleRows.sort((first: number, second: number) => second - first);
+            }
+            if (ruleRows.length < 2) {
+              return group;
+            }
+
+            const textBlocks = group.coordinates.filter(
+              (block: any) =>
+                !!block?.str?.trim() &&
+                !block.images?.length &&
+                [block.x, block.y, block.width, block.height].every(Number.isFinite) &&
+                isHorizontalText(block),
+            );
+            const isMultiLine = (block: any): boolean => String(block.str).trim().includes('\n');
+            const singleLineBlocks = textBlocks.filter((block: any) => !isMultiLine(block));
+            const multiLineBlocks = textBlocks.filter(isMultiLine);
+
+            /** A table row: numeric cells in several columns and a label next to them. */
+            const isLabelledDataLine = (line: TextLine): boolean => {
+              const numericColumns = new Set<number>();
+              let hasLabel = false;
+
+              line.blocks.forEach(block => {
+                if (!isNumericLikeText(block.str)) {
+                  hasLabel = true;
+                  return;
+                }
+                const column = getBlockColumnIndex(cols, block.x);
+                if (column >= 0) {
+                  numericColumns.add(column);
+                }
+              });
+
+              return hasLabel && numericColumns.size >= MIN_DATA_CELLS;
+            };
+
+            const countCrossedBorders = (block: any): number =>
+              cols
+                .slice(1, -1)
+                .filter(border => block.x < border - AXIS_TOLERANCE && block.x + block.width > border + AXIS_TOLERANCE).length;
+
+            /** Running text (notes, a title): one block per line, at least one block spans several columns. */
+            const isSpanningTextBand = (lines: TextLine[]): boolean =>
+              lines.length > 0 &&
+              lines.every(line => line.blocks.length === 1) &&
+              lines.some(line => countCrossedBorders(line.blocks[0]) >= MIN_CROSSED_BORDERS);
+
+            const isHeaderBandAt = (top: number): boolean =>
+              Object.keys(group.headerRows || {}).some((key: string) => {
+                const boundaries = key.split('-').map(Number).filter(Number.isFinite);
+                return boundaries.length > 0 && Math.abs(Math.max(...boundaries) - top) <= AXIS_TOLERANCE;
+              });
+
+            // Blocks of one phrase: neighbours on the same baseline no further apart than a text height
+            // (the extractor can cut one title into several blocks at a word space).
+            const isOnePhrase = (blocks: any[]): boolean => {
+              const sorted = [...blocks].sort((first: any, second: any) => first.x - second.x);
+
+              return sorted.every((block: any, index: number) => {
+                if (index === 0) {
+                  return true;
+                }
+
+                const previous = sorted[index - 1];
+
+                return (
+                  Math.abs(block.y - previous.y) <= AXIS_TOLERANCE &&
+                  block.x - (previous.x + previous.width) <= Math.max(block.height, 1)
+                );
+              });
+            };
+
+            // A band with a single phrase between two full-width rules is a section title ("Impacts on
+            // participating teachers"): the row belongs to the table and spans all its columns.
+            const isSectionRowBand = (top: number, bottom: number): boolean => {
+              const bandBlocks = textBlocks.filter((block: any) => block.y > bottom && block.y < top);
+              const rules = pageGroup?.edges || group.edges || [];
+
+              return (
+                bandBlocks.length > 0 &&
+                !isHeaderBandAt(top) &&
+                bandBlocks.every((block: any) => !isMultiLine(block)) &&
+                isOnePhrase(bandBlocks) &&
+                [top, bottom].every(
+                  (y: number) => getHorizontalRuleCoverage(rules, y, tableLeft, tableRight) >= RULE_COVERAGE
+                )
+              );
+            };
+
+            // The topmost line of a header band that is centred over several cells of the lines below it
+            // ("Involvement of pupils in") is a title row of its own. Without a separator it lands in the
+            // same grid row as the sub-headers.
+            const getHeaderTitleSeparator = (top: number, bottom: number): number | null => {
+              if (!isHeaderBandAt(top)) {
+                return null;
+              }
+
+              const bandBlocks = textBlocks.filter((block: any) => block.y > bottom && block.y < top);
+
+              if (bandBlocks.length < 3) {
+                return null;
+              }
+
+              const getTop = (block: any): number => block.y + block.height;
+              const highestTop = Math.max(...bandBlocks.map(getTop));
+              const titleBlocks = bandBlocks.filter(
+                (block: any) => !isMultiLine(block) && getTop(block) >= highestTop - AXIS_TOLERANCE
+              );
+              const restBlocks = bandBlocks.filter((block: any) => !titleBlocks.includes(block));
+
+              if (!titleBlocks.length || restBlocks.length < 2 || !isOnePhrase(titleBlocks)) {
+                return null;
+              }
+
+              const titleBottom = Math.min(...titleBlocks.map((block: any) => block.y));
+              const restTop = Math.max(...restBlocks.map(getTop));
+
+              if (!(titleBottom > restTop)) {
+                return null;
+              }
+
+              const titleLeft = Math.min(...titleBlocks.map((block: any) => block.x));
+              const titleRight = Math.max(...titleBlocks.map((block: any) => block.x + block.width));
+              const firstColumn = getBlockColumnIndex(cols, titleLeft);
+              const lastColumn = getBlockColumnIndex(cols, titleRight - AXIS_TOLERANCE);
+              const crossedBorders = cols
+                .slice(1, -1)
+                .filter((border) => titleLeft < border - AXIS_TOLERANCE && titleRight > border + AXIS_TOLERANCE).length;
+
+              if (firstColumn < 0 || lastColumn <= firstColumn || crossedBorders < MIN_CROSSED_BORDERS) {
+                return null;
+              }
+
+              const spannedBlocks = restBlocks.filter((block: any) => {
+                const column = getBlockColumnIndex(cols, block.x);
+                return column >= firstColumn && column <= lastColumn;
+              });
+
+              if (spannedBlocks.length < 2) {
+                return null;
+              }
+
+              const spannedLeft = Math.min(...spannedBlocks.map((block: any) => block.x));
+              const spannedRight = Math.max(...spannedBlocks.map((block: any) => block.x + block.width));
+              const centersApart = Math.abs((titleLeft + titleRight) / 2 - (spannedLeft + spannedRight) / 2);
+
+              if (centersApart > (spannedRight - spannedLeft) * TITLE_CENTER_TOLERANCE) {
+                return null;
+              }
+
+              return (titleBottom + restTop) / 2;
+            };
+
+            const separators: number[] = [];
+            const headerSeparators: number[] = [];
+            const textRowBands: Array<{ top: number; bottom: number }> = [];
+            const spanningTextBands: Array<{ top: number; bottom: number }> = [];
+
+            ruleRows.slice(0, -1).forEach((top, index) => {
+
+              const bottom = ruleRows[index + 1];
+              const isInBand = (block: any): boolean => block.y > bottom && block.y < top;
+              const lines = buildTextLines(singleLineBlocks.filter(isInBand));
+              DEBUG_LOG &&
+                console.error('[BAND TEXT ROWS BAND]', {
+                  top: +top.toFixed(2),
+                  bottom: +bottom.toFixed(2),
+                  lines: lines.length,
+                  labelledDataLines: lines.filter(isLabelledDataLine).length,
+                  multiLineBlocks: multiLineBlocks.filter(isInBand).length,
+                });
+
+              if (lines.filter(isLabelledDataLine).length >= MIN_LABELLED_DATA_LINES) {
+                const bandSeparators = getLineSeparators(lines, multiLineBlocks);
+                if (bandSeparators.length) {
+                  separators.push(...bandSeparators);
+                  textRowBands.push({ top, bottom });
+                }
+                return;
+              }
+
+              const titleSeparator = getHeaderTitleSeparator(top, bottom);
+
+              if (titleSeparator !== null) {
+                separators.push(titleSeparator);
+                headerSeparators.push(titleSeparator);
+                return;
+              }
+
+              if (isSectionRowBand(top, bottom)) {
+                spanningTextBands.push({ top, bottom });
+                return;
+              }
+
+              if (!multiLineBlocks.some(isInBand) && isSpanningTextBand(lines)) {
+                separators.push(...getParagraphSeparators(lines, PARAGRAPH_GAP_RATIO));
+                spanningTextBands.push({ top, bottom });
+              }
+            });
+
+            if (!separators.length && !spanningTextBands.length) {
+              return group;
+            }
+
+            group.rows = [...new Set([...(group.rows || []), ...separators])].sort((first: number, second: number) => first - second);
+            group.synthesizedRows = [...(group.synthesizedRows || []), ...separators];
+            group.textRowBands = textRowBands;
+            group.spanningTextBands = spanningTextBands;
+
+            if (headerSeparators.length) {
+              group.headerRows = determineHeaderRows({
+                coordinates: group.coordinates || [],
+                edges: group.edges || [],
+                rectangles: group.rectangles || [],
+                rows: [...group.rows],
+                cols: group.cols || [],
+                lineMaxWidth,
+                separatorRows: group.synthesizedRows || [],
+              });
+            }
+
+            DEBUG_LOG &&
+              console.error('[BAND TEXT ROWS]', {
+                bands: textRowBands.length,
+                spanningBands: spanningTextBands.length,
+                separators: separators.length,
+              });
+
+            return group;
+          }
+
           //Function for defining tables
           function defineGroups(options) {
             let { item, type, axis, tolerance, groups, lineMaxWidth, downcheck } = options;
@@ -9267,7 +10621,41 @@ export function init({
             return groups;
           }
 
+          /**
+ * Share of the span [left, right] covered by visible horizontal rules lying on the row y.
+ * A rule drawn in several segments (one per cell) still counts as one rule.
+ */
+          function getHorizontalRuleCoverage(edges: any[], y: number, left: number, right: number): number {
+            if (!(right > left)) {
+              return 0;
+            }
 
+            const tolerance = Math.max(lineMaxWidth, 1);
+            const intervals: Array<[number, number]> = [];
+
+            (edges || []).forEach((edge: any) => {
+              const isRuleOnRow =
+                [edge?.x, edge?.y, edge?.width, edge?.height].every(Number.isFinite) &&
+                isVisibleVector(edge) &&
+                !edge['_isFakeLine'] &&
+                edge.height < lineMaxWidth &&
+                edge.width > lineMaxWidth &&
+                Math.abs(edge.y - y) <= tolerance;
+
+              if (!isRuleOnRow) {
+                return;
+              }
+
+              const from = Math.max(left, edge.x);
+              const to = Math.min(right, edge.x + edge.width);
+
+              if (to > from) {
+                intervals.push([from, to]);
+              }
+            });
+
+            return getCoveredLength(intervals) / (right - left);
+          }
 
           // Union length of intervals.
           function getCoveredLength(intervals: Array<[number, number]>): number {
@@ -9529,7 +10917,7 @@ export function init({
             tableGroups = tableGroups.map(group => collapseEmptyGutterColumns(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => trimUnsupportedTrailingRows(group, lineMaxWidth));//!BUG fpdf_example-1.pdf (the last row of the table is missing)
             traceTableRows('trimTrailing', tableGroups);
-            tableGroups = tableGroups.map((group) => trimTitleBand(group, lineMaxWidth));
+            tableGroups = tableGroups.map(group => trimTitleBand(group, lineMaxWidth));
 
             tableGroups = tableGroups.map(group => trimFullWidthTitleRow(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => removeFillSeamRows(group, lineMaxWidth));
@@ -9538,6 +10926,9 @@ export function init({
             tableGroups = tableGroups.map(group => refineTextOnlyTopRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => rebuildUnseparatedRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => applyLeaderRowBoundaries(group));
+            tableGroups = tableGroups.map((group) =>
+              splitBandsIntoTextRows(inferColumnsFromBodyText(group, pageGroups[0], lineMaxWidth), pageGroups[0])
+            );
 
             tableGroups = [...tableGroups, ...panelTableGroups];
 
@@ -9552,12 +10943,27 @@ export function init({
               const keep = isTableGroup(group, lineMaxWidth);
               return keep;
             });
+            tableGroups = tableGroups.map(group =>
+              attachDetachedHeaderRow(group, pageGroups[0], tableGroups, lineMaxWidth)
+            );
+            tableGroups = mergeGroupsAcrossRuleGaps(tableGroups, pageGroups[0], lineMaxWidth);
             traceTableRows('final', tableGroups);
-            // Tables without visible borders: search only within text that is not occupied by the found tables
-            const recoveredGroups = recoverBorderlessTextTables({
+
+            const segmentedRecoveries = recoverSegmentedRuleTables({ coordinates, tableGroups });
+            const replacedGroups = new Set(segmentedRecoveries.flatMap(recovery => recovery.replaces));
+            tableGroups = tableGroups.filter(group => !replacedGroups.has(group));
+            const segmentedGroups = segmentedRecoveries.map(recovery => recovery.group);
+
+            const borderlessGroups = recoverBorderlessTextTables({
               coordinates,
-              tableGroups,
+              tableGroups: [...tableGroups, ...segmentedGroups],
             });
+            const ruleFramedGroups = recoverRuleFramedTables({
+              coordinates,
+              tableGroups: [...tableGroups, ...segmentedGroups, ...borderlessGroups],
+            });
+            // Tables without visible borders: search only within text that is not occupied by the found tables
+            const recoveredGroups = [...segmentedGroups, ...borderlessGroups, ...ruleFramedGroups];
 
             if (recoveredGroups.length) {
               const getTop = (group: any): number =>
@@ -10217,24 +11623,64 @@ export function init({
                     ),
                   });
 
+
+                // A row with one text block between two full-width rules inside a table (a section title)
+                // is a row of the table, not a gap between tables: data rows exist above and below it.
+                const SECTION_RULE_COVERAGE = 0.8;
+                const sectionLeft = rowCols[0];
+                const sectionRight = rowCols[rowCols.length - 1];
+                const intervalTextCounts = groupRows.slice(0, -1).map(
+                  (firstRow: number, rowIndex: number) =>
+                    filterBlocks(group.coordinates || [], {
+                      ['y']: [firstRow, groupRows[rowIndex + 1]],
+                      strictIntersecting: true,
+                    }).length
+                );
+
+                const isSectionRow = (rowIndex: number): boolean => {
+                  if (intervalTextCounts[rowIndex] !== 1) {
+                    return false;
+                  }
+
+                  const hasDataAbove = intervalTextCounts.slice(0, rowIndex).some((count: number) => count >= 2);
+                  const hasDataBelow = intervalTextCounts.slice(rowIndex + 1).some((count: number) => count >= 2);
+
+                  return (
+                    hasDataAbove &&
+                    hasDataBelow &&
+                    [groupRows[rowIndex], groupRows[rowIndex + 1]].every(
+                      (y: number) =>
+                        getHorizontalRuleCoverage(visibleGroupEdges, y, sectionLeft, sectionRight) >= SECTION_RULE_COVERAGE
+                    )
+                  );
+                };
+
                 groupRows.slice(0, -1).forEach((firstRow, rowIndex) => {
                   let secondRow = groupRows[rowIndex + 1];
-                  let targetRange = headerRanges.find(item => {
+                  let targetRange = headerRanges.find((item) => {
                     let res = item.range[0] == firstRow;//checkRectangleRanges({y: +firstRow}, { y: [item.range[0], item.range[item.range.length - 1]]}, { axis: 'y', strict:true, strictIntersecting:true }).isContained
                     return res;
                   });
 
-                  let textBlocks = secondRow ? filterBlocks(group.coordinates || [], {
-                    ['y']: [firstRow, secondRow],
-                    strictIntersecting: true
-                  }) : [];
+                  // 0 is a valid coordinate (after the page rotation the lowest table border
+                  // lies exactly on y = 0), so the presence of the border is checked, not its truthiness
+                  const hasSecondRow = Number.isFinite(secondRow);
 
-                  let visibleEdges = (group.edges || []).filter(item => isVisibleVector(item));
-                  let edges = secondRow ? filterBlocks(visibleEdges, {
-                    ['y']: [firstRow, secondRow],
-                    strictIntersecting: true,
-                    tolerance: -(group.borderSize * 2)
-                  }) : [];
+                  let textBlocks = hasSecondRow
+                    ? filterBlocks(group.coordinates || [], {
+                      ['y']: [firstRow, secondRow],
+                      strictIntersecting: true,
+                    })
+                    : [];
+
+                  let visibleEdges = (group.edges || []).filter((item) => isVisibleVector(item));
+                  let edges = hasSecondRow
+                    ? filterBlocks(visibleEdges, {
+                      ['y']: [firstRow, secondRow],
+                      strictIntersecting: true,
+                      tolerance: -(group.borderSize * 2),
+                    })
+                    : [];
 
                   const detachedSideTableRow =
                     hasDetachedSideTableRow(
@@ -10251,10 +11697,18 @@ export function init({
                   let textBlocksLength = textBlocks.length;
                   let edgesLength = edges.length;
 
-                  let splitRowsCondition = (() => {
-                    let minRowsLength = 3;
-                    return (groupRows.length - 1 > minRowsLength) ? (textBlocksLength <= 1) : !textBlocksLength;
-                  })();
+                  const keepsSectionRow = isSectionRow(rowIndex);
+
+                  let splitRowsCondition =
+                    !keepsSectionRow &&
+                    (() => {
+                      let minRowsLength = 3;
+                      return groupRows.length - 1 > minRowsLength ? textBlocksLength <= 1 : !textBlocksLength;
+                    })();
+
+                  DEBUG_LOG &&
+                    keepsSectionRow &&
+                    console.error('[SECTION ROW KEPT]', { top: +firstRow.toFixed(2), bottom: +secondRow.toFixed(2) });
 
                   /*
                    * ---------------------------------------------------------
@@ -10511,25 +11965,30 @@ export function init({
 
                   groupCols.slice(0, -1).forEach((firstCol, colIndex) => {
                     let secondCol = groupCols[colIndex + 1];
+                    const hasSecondCol = Number.isFinite(secondCol);
                     let textBlocksOnRows = [];
                     let edgesOnRows = [];
                     rowRange.slice(0, -1).forEach((item, rowIndex) => {
                       let firstRow = rowRange[rowIndex];
                       let secondRow = rowRange[rowIndex + 1];
 
-                      let textBlocks = secondCol ? filterBlocks(group.coordinates || [], {
-                        ['x']: [firstCol, secondCol],
-                        ['y']: [firstRow, secondRow],
-                        strictIntersecting: true
-                      }) : [];
+                      let textBlocks = hasSecondCol
+                        ? filterBlocks(group.coordinates || [], {
+                          ['x']: [firstCol, secondCol],
+                          ['y']: [firstRow, secondRow],
+                          strictIntersecting: true,
+                        })
+                        : [];
 
                       let visibleEdges = (group.edges || []).filter(item => isVisibleVector(item));
-                      let edges = secondCol ? filterBlocks(visibleEdges, {
-                        ['x']: [firstCol, secondCol],
-                        ['y']: [firstRow, secondRow],
-                        strictIntersecting: true,
-                        tolerance: -(group.borderSize * 2)
-                      }) : [];
+                      let edges = hasSecondCol
+                        ? filterBlocks(visibleEdges, {
+                          ['x']: [firstCol, secondCol],
+                          ['y']: [firstRow, secondRow],
+                          strictIntersecting: true,
+                          tolerance: -(group.borderSize * 2),
+                        })
+                        : [];
 
                       textBlocksOnRows.push(textBlocks);
                       edgesOnRows.push(edges);
@@ -11507,23 +12966,28 @@ export function init({
                   return [block];
                 }
 
-                const baselines = lines.map(line => line.baseline);
-                const lineHeight = Math.max(block.height - (Math.max(...baselines) - Math.min(...baselines)), 1);
+                return blockToLineBlocks(block, lines);
 
-                return lines.map((line, lineIndex) => ({
-                  ...block,
-                  // The first line keeps the original index, so the page-level block stays "claimed".
-                  index: lineIndex === 0 ? block.index : block.index + lineIndex / 1000,
-                  str: line.str,
-                  templateStr: line.str,
-                  chars: line.chars,
-                  x: line.left,
-                  y: line.baseline,
-                  width: line.right - line.left,
-                  height: lineHeight,
-                  transform: [lineHeight, 0, 0, lineHeight, line.left, line.baseline],
-                }));
               });
+            }
+
+            function blockToLineBlocks(block: any, lines: BlockLine[]): any[] {
+              const baselines = lines.map(line => line.baseline);
+              const lineHeight = Math.max(block.height - (Math.max(...baselines) - Math.min(...baselines)), 1);
+
+              return lines.map((line, lineIndex) => ({
+                ...block,
+                // The first line keeps the original index, so the page-level block stays "claimed".
+                index: lineIndex === 0 ? block.index : block.index + lineIndex / 1000,
+                str: line.str,
+                templateStr: line.str,
+                chars: line.chars,
+                x: line.left,
+                y: line.baseline,
+                width: line.right - line.left,
+                height: lineHeight,
+                transform: [lineHeight, 0, 0, lineHeight, line.left, line.baseline],
+              }));
             }
 
             /**
@@ -11573,6 +13037,103 @@ export function init({
               });
 
               return { frameGroups, panelGroups };
+            }
+
+            function attachOuterRuleFrame(group: any, lineHeight: number): void {
+              const COVERAGE = 0.85;
+              const AXIS_TOLERANCE = 1.5;
+              const reach = Math.max(lineHeight * 1.5, 6);
+
+              const left = Math.min(...group.cols);
+              const right = Math.max(...group.cols);
+              const top = Math.max(...group.rows);
+              const bottom = Math.min(...group.rows);
+
+              // The visible rule that bounds one side of the table: its axis lies a hair inside or up to
+              // `reach` outside of the side, and it covers the whole side.
+              const findSideRule = (options: {
+                isHorizontal: boolean;
+                side: number;
+                outward: 1 | -1;
+                spanFrom: number;
+                spanTo: number;
+              }): any[] | null => {
+                const { isHorizontal, side, outward, spanFrom, spanTo } = options;
+                const clusters: Array<{ center: number; edges: any[]; intervals: Array<[number, number]> }> = [];
+
+                edges.forEach((edge: any) => {
+                  const isRule =
+                    [edge.x, edge.y, edge.width, edge.height].every(Number.isFinite) &&
+                    isVisibleVector(edge) &&
+                    !edge['_isFakeLine'] &&
+                    (isHorizontal
+                      ? edge.height < lineMaxWidth && edge.width > lineMaxWidth
+                      : edge.width < lineMaxWidth && edge.height > lineMaxWidth);
+
+                  if (!isRule) {
+                    return;
+                  }
+
+                  const center = isHorizontal ? edge.y + edge.height / 2 : edge.x + edge.width / 2;
+                  const offset = (center - side) * outward;
+
+                  if (offset < -AXIS_TOLERANCE || offset > reach) {
+                    return;
+                  }
+
+                  const from = isHorizontal ? edge.x : edge.y;
+                  const to = from + (isHorizontal ? edge.width : edge.height);
+                  let cluster = clusters.find(item => Math.abs(item.center - center) <= AXIS_TOLERANCE);
+
+                  if (!cluster) {
+                    cluster = { center, edges: [], intervals: [] };
+                    clusters.push(cluster);
+                  }
+
+                  cluster.edges.push(edge);
+                  cluster.intervals.push([from, to]);
+                });
+
+                const spanLength = spanTo - spanFrom;
+                const covering = clusters.filter(cluster => {
+                  const clipped = cluster.intervals
+                    .map(([from, to]): [number, number] => [Math.max(from, spanFrom), Math.min(to, spanTo)])
+                    .filter(([from, to]) => to > from);
+                  const starts = cluster.intervals.map(([from]) => from);
+                  const ends = cluster.intervals.map(([, to]) => to);
+
+                  return (
+                    getCoveredLength(clipped) >= spanLength * COVERAGE &&
+                    Math.min(...starts) >= spanFrom - reach &&
+                    Math.max(...ends) <= spanTo + reach
+                  );
+                });
+
+                if (!covering.length) {
+                  return null;
+                }
+
+                return covering.sort((a, b) => Math.abs(a.center - side) - Math.abs(b.center - side))[0].edges;
+              };
+
+              const frame = [
+                findSideRule({ isHorizontal: true, side: top, outward: 1, spanFrom: left, spanTo: right }),
+                findSideRule({ isHorizontal: true, side: bottom, outward: -1, spanFrom: left, spanTo: right }),
+                findSideRule({ isHorizontal: false, side: left, outward: -1, spanFrom: bottom, spanTo: top }),
+                findSideRule({ isHorizontal: false, side: right, outward: 1, spanFrom: bottom, spanTo: top }),
+              ];
+
+              if (frame.some(sideRule => !sideRule)) {
+                return;
+              }
+
+              const frameEdges = frame.flat() as any[];
+
+              group.edges = uniqueArr([...(group.edges || []), ...frameEdges], ['x', 'y', 'width', 'height']);
+              group.edgesRows = [...new Set([...(group.edgesRows || []), ...frame[0]!.map((edge: any) => edge.y), ...frame[1]!.map((edge: any) => edge.y)])].sort((a, b) => a - b);
+              group.edgesCols = [...new Set([...(group.edgesCols || []), ...frame[2]!.map((edge: any) => edge.x), ...frame[3]!.map((edge: any) => edge.x)])].sort((a, b) => a - b);
+
+              DEBUG_LOG && console.error('[OUTER FRAME ATTACHED]', { edges: frameEdges.length });
             }
 
             /**
@@ -11699,68 +13260,101 @@ export function init({
                 if (run.length >= MIN_LINES) {
                   runs.push(run);
                 }
+
                 run = [];
                 columnRanges = [];
                 pitches = [];
               };
 
               const startRun = (line: any): void => {
+                line.cells = [...line.blocks];
                 run = [line];
-                columnRanges = line.blocks.map((block: any) => ({
-                  left: block.x,
-                  right: block.x + block.width,
-                }));
+                columnRanges = line.blocks.map((block: any) => ({ left: block.x, right: block.x + block.width }));
                 pitches = [];
               };
 
-              const continuesRun = (line: any): boolean => {
-                const previous = run[run.length - 1];
+              /**
+               * Assigns the blocks of a line to the columns of the run. Usually it is one block per column.
+               * A merged cell is also allowed: a block that spans neighbouring columns, as long as every
+               * column of the run is covered exactly once and in order. Returns null when the line does not fit.
+               * Only single-column blocks are returned in `cells`; spanning blocks must not widen a column.
+               */
+              const getRunCells = (line: any, slack: number): Array<any | null> | null => {
+                const getColumns = (block: any): number[] =>
+                  columnRanges
+                    .map((range, index) =>
+                      block.x < range.right + slack && block.x + block.width > range.left - slack ? index : -1
+                    )
+                    .filter(index => index >= 0);
 
-                if (line.blocks.length !== previous.blocks.length) {
-                  return false;
+                const hasOwnColumns =
+                  line.blocks.length === columnRanges.length &&
+                  line.blocks.every((block: any, index: number) => getColumns(block).includes(index));
+
+                if (hasOwnColumns) {
+                  return [...line.blocks];
                 }
 
+                const cells: Array<any | null> = columnRanges.map(() => null);
+                let nextColumn = 0;
+
+                for (const block of line.blocks) {
+                  const columns = getColumns(block);
+                  const isContiguous =
+                    columns.length > 0 &&
+                    columns[0] === nextColumn &&
+                    columns.every((column, offset) => column === columns[0] + offset);
+
+                  if (!isContiguous) {
+                    return null;
+                  }
+
+                  if (columns.length === 1) {
+                    cells[columns[0]] = block;
+                  }
+
+                  nextColumn = columns[columns.length - 1] + 1;
+                }
+
+                return nextColumn === columnRanges.length ? cells : null;
+              };
+
+              const getContinuingCells = (line: any): Array<any | null> | null => {
+                const previous = run[run.length - 1];
                 const pitch = previous.baseline - line.baseline;
 
                 if (pitch <= 0 || pitch > previous.height * MAX_PITCH_IN_HEIGHTS) {
-                  return false;
+                  return null;
                 }
 
                 if (pitches.length) {
                   const reference = median(pitches);
 
                   if (Math.abs(pitch - reference) > reference * PITCH_TOLERANCE) {
-                    return false;
+                    return null;
                   }
                 }
 
-                // The kth block of a row must be above or below the kth column of the series
-                const slack = line.height * 0.5;
-
-                return line.blocks.every(
-                  (block: any, index: number) =>
-                    block.x < columnRanges[index].right + slack &&
-                    block.x + block.width > columnRanges[index].left - slack
-                );
+                return getRunCells(line, line.height * 0.5);
               };
 
-              lines.forEach((line) => {
+              lines.forEach(line => {
                 if (line.blocks.length < MIN_COLUMNS) {
                   closeRun();
                   return;
                 }
 
-                if (run.length && continuesRun(line)) {
+                const cells = run.length ? getContinuingCells(line) : null;
+
+                if (cells) {
                   pitches.push(run[run.length - 1].baseline - line.baseline);
-
-                  line.blocks.forEach((block: any, index: number) => {
-                    columnRanges[index].left = Math.min(columnRanges[index].left, block.x);
-                    columnRanges[index].right = Math.max(
-                      columnRanges[index].right,
-                      block.x + block.width
-                    );
+                  line.cells = cells;
+                  cells.forEach((block: any, index: number) => {
+                    if (block) {
+                      columnRanges[index].left = Math.min(columnRanges[index].left, block.x);
+                      columnRanges[index].right = Math.max(columnRanges[index].right, block.x + block.width);
+                    }
                   });
-
                   run.push(line);
                   return;
                 }
@@ -11776,14 +13370,15 @@ export function init({
 
               runs.forEach((lineRun) => {
                 const blocks = lineRun.flatMap((line: any) => line.blocks);
-                const columnCount = lineRun[0].blocks.length;
+                const columnCount = lineRun[0].cells.length;
+                const ranges = Array.from({ length: columnCount }, (_, index) => {
+                  const cells = lineRun.map((line: any) => line.cells[index]).filter(Boolean);
 
-                const ranges = Array.from({ length: columnCount }, (_, index) => ({
-                  left: Math.min(...lineRun.map((line: any) => line.blocks[index].x)),
-                  right: Math.max(
-                    ...lineRun.map((line: any) => line.blocks[index].x + line.blocks[index].width)
-                  ),
-                }));
+                  return {
+                    left: Math.min(...cells.map((block: any) => block.x)),
+                    right: Math.max(...cells.map((block: any) => block.x + block.width)),
+                  };
+                });
 
                 // There must be a space between the columns
                 const hasGutters = ranges.every(
@@ -11841,11 +13436,666 @@ export function init({
                       cols: cols.map((value) => +value.toFixed(2)),
                     });
 
+                  attachOuterRuleFrame(group, lineHeight);
                   recovered.push(group);
                 });
               });
 
               return recovered;
+            }
+
+            function recoverRuleFramedTables(options: { coordinates: any[]; tableGroups: any[] }): any[] {
+              const { coordinates, tableGroups } = options;
+
+              const RULES_IN_FRAME = 3; // top rule, header rule, bottom rule
+              const AXIS_TOLERANCE = 1.5;
+              const EXTENT_TOLERANCE = 2;
+              const MIN_RULE_COVERAGE = 0.8;
+              const MAX_SEGMENT_GAP = 3;
+              const MIN_COLUMNS = 3;
+              const MIN_HEADER_BLOCKS = 2;
+              const MIN_BODY_LINES = 2;
+              const MIN_POPULATED_COLUMNS = 3;
+              const MIN_POPULATED_LINES_SHARE = 0.5;
+              const BAND_MERGE_TOLERANCE = 0.25;
+
+              type Rule = {
+                center: number;
+                y: number;
+                left: number;
+                right: number;
+                intervals: Array<[number, number]>;
+                edges: any[];
+              };
+
+              const average = (values: number[]): number => values.reduce((sum, value) => sum + value, 0) / values.length;
+
+              // 1. Wide visible horizontal rules of the page, clustered by their axis.
+              const clusters: Rule[] = [];
+
+              edges.forEach((edge: any) => {
+                const isRule =
+                  [edge.x, edge.y, edge.width, edge.height].every(Number.isFinite) &&
+                  isVisibleVector(edge) &&
+                  !edge['_isFakeLine'] &&
+                  edge.height < lineMaxWidth &&
+                  edge.width > lineMaxWidth;
+
+                if (!isRule) {
+                  return;
+                }
+
+                const center = edge.y + edge.height / 2;
+                let cluster = clusters.find(item => Math.abs(item.center - center) <= AXIS_TOLERANCE);
+
+                if (!cluster) {
+                  cluster = { center, y: edge.y, left: Infinity, right: -Infinity, intervals: [], edges: [] };
+                  clusters.push(cluster);
+                }
+
+                cluster.y = Math.min(cluster.y, edge.y);
+                cluster.left = Math.min(cluster.left, edge.x);
+                cluster.right = Math.max(cluster.right, edge.x + edge.width);
+                cluster.intervals.push([edge.x, edge.x + edge.width]);
+                cluster.edges.push(edge);
+              });
+
+              const rules = clusters
+                .filter(rule => getCoveredLength(rule.intervals) >= (rule.right - rule.left) * MIN_RULE_COVERAGE)
+                .sort((first, second) => second.center - first.center);
+
+              // 2. A frame is a run of exactly three rules of the same extent.
+              const runs: Rule[][] = [];
+
+              rules.forEach(rule => {
+                const run = runs[runs.length - 1];
+                const hasSameExtent =
+                  !!run &&
+                  Math.abs(run[0].left - rule.left) <= EXTENT_TOLERANCE &&
+                  Math.abs(run[0].right - rule.right) <= EXTENT_TOLERANCE;
+
+                if (hasSameExtent) {
+                  run.push(rule);
+                } else {
+                  runs.push([rule]);
+                }
+              });
+
+              // Text that already belongs to a table is not touched.
+              const claimedIndexes = new Set<number>();
+              const claimedBoxes: Array<{ left: number; right: number; bottom: number; top: number }> = [];
+
+              tableGroups.forEach((group: any) => {
+                (group.coordinates || []).forEach((block: any) => claimedIndexes.add(block.index));
+
+                if (group?.x?.length === 2 && group?.y?.length === 2) {
+                  claimedBoxes.push({ left: group.x[0], right: group.x[1], bottom: group.y[0], top: group.y[1] });
+                }
+              });
+
+              const isClaimed = (block: any): boolean => {
+                if (claimedIndexes.has(block.index)) {
+                  return true;
+                }
+
+                const centerX = block.x + block.width / 2;
+                const centerY = block.y + block.height / 2;
+
+                return claimedBoxes.some(
+                  box =>
+                    centerX >= box.left - 1 && centerX <= box.right + 1 && centerY >= box.bottom - 1 && centerY <= box.top + 1
+                );
+              };
+
+              // Column borders: the places where segments of at least two rules meet.
+              const getRuleColumnBorders = (frame: Rule[]): number[] => {
+                const left = average(frame.map(rule => rule.left));
+                const right = average(frame.map(rule => rule.right));
+                const breakpoints: Array<{ x: number; rule: number }> = [];
+
+                frame.forEach((rule, ruleIndex) => {
+                  const segments = [...rule.intervals].sort((first, second) => first[0] - second[0]);
+                  let end = segments[0][1];
+
+                  for (let index = 1; index < segments.length; index++) {
+                    const [from, to] = segments[index];
+                    const gap = from - end;
+
+                    if (gap >= -1 && gap <= MAX_SEGMENT_GAP) {
+                      breakpoints.push({ x: (end + from) / 2, rule: ruleIndex });
+                    }
+
+                    end = Math.max(end, to);
+                  }
+                });
+
+                const supported: Array<{ xs: number[]; rules: Set<number> }> = [];
+
+                breakpoints
+                  .sort((first, second) => first.x - second.x)
+                  .forEach(point => {
+                    const last = supported[supported.length - 1];
+
+                    if (last && point.x - last.xs[0] <= AXIS_TOLERANCE) {
+                      last.xs.push(point.x);
+                      last.rules.add(point.rule);
+                    } else {
+                      supported.push({ xs: [point.x], rules: new Set([point.rule]) });
+                    }
+                  });
+
+                const interior = supported
+                  .filter(cluster => cluster.rules.size >= 2)
+                  .map(cluster => average(cluster.xs))
+                  .filter(x => x > left + MAX_SEGMENT_GAP && x < right - MAX_SEGMENT_GAP);
+
+                return [left, ...interior, right];
+              };
+
+              const recoverFrame = (frame: Rule[]): any | null => {
+                const [topRule, headerRule, bottomRule] = frame;
+                const frameLeft = average(frame.map(rule => rule.left));
+                const frameRight = average(frame.map(rule => rule.right));
+
+                const frameBlocks = coordinates.filter((block: any) => {
+                  const hasText = !!block?.str?.trim() && !block.images?.length;
+                  const hasBox = [block?.x, block?.y, block?.width, block?.height].every(Number.isFinite);
+
+                  if (!hasText || !hasBox || !isHorizontalText(block)) {
+                    return false;
+                  }
+
+                  const centerX = block.x + block.width / 2;
+
+                  return (
+                    block.y > bottomRule.center &&
+                    block.y < topRule.center &&
+                    centerX >= frameLeft - EXTENT_TOLERANCE &&
+                    centerX <= frameRight + EXTENT_TOLERANCE
+                  );
+                });
+                const headerBlocks = frameBlocks.filter((block: any) => block.y > headerRule.center);
+                const bodyBlocks = frameBlocks.filter((block: any) => block.y <= headerRule.center);
+
+                if (headerBlocks.length < MIN_HEADER_BLOCKS || !bodyBlocks.length || frameBlocks.some(isClaimed)) {
+                  return null;
+                }
+
+                let cols = getRuleColumnBorders(frame);
+
+                if (cols.length - 1 < MIN_COLUMNS) {
+                  cols = inferTextColumnBorders(bodyBlocks, frameLeft, frameRight) || [];
+                }
+
+                if (cols.length - 1 < MIN_COLUMNS) {
+                  return null;
+                }
+
+                // Header cells must sit in single columns; spanning headers are not supported here.
+                const innerBorders = cols.slice(1, -1);
+                const hasSpanningHeader = headerBlocks.some((block: any) =>
+                  innerBorders.some(
+                    border => block.x < border - AXIS_TOLERANCE && block.x + block.width > border + AXIS_TOLERANCE
+                  )
+                );
+
+                if (hasSpanningHeader) {
+                  return null;
+                }
+
+                // Body lines: blocks whose boxes overlap vertically form one line.
+                const bands: Array<{ bottom: number; top: number; blocks: any[] }> = [];
+
+                [...bodyBlocks]
+                  .sort((first: any, second: any) => first.y - second.y)
+                  .forEach((block: any) => {
+                    const last = bands[bands.length - 1];
+
+                    if (last && block.y <= last.top + BAND_MERGE_TOLERANCE) {
+                      last.top = Math.max(last.top, block.y + block.height);
+                      last.blocks.push(block);
+                    } else {
+                      bands.push({ bottom: block.y, top: block.y + block.height, blocks: [block] });
+                    }
+                  });
+
+                if (bands.length < MIN_BODY_LINES) {
+                  return null;
+                }
+
+                const populatedLines = bands.filter(band => {
+                  const columns = band.blocks.map((block: any) => getBlockColumnIndex(cols, block.x)).filter(column => column >= 0);
+
+                  return new Set(columns).size >= MIN_POPULATED_COLUMNS;
+                }).length;
+
+                if (populatedLines < bands.length * MIN_POPULATED_LINES_SHARE) {
+                  return null;
+                }
+
+                // Rows: the three rules plus a separator in the gap between neighbouring body lines.
+                const separators = bands.slice(0, -1).map((lower, index) => {
+                  const gap = bands[index + 1].bottom - lower.top;
+
+                  return lower.top + gap / 2;
+                });
+
+                if (separators.some(y => y <= bottomRule.y || y >= headerRule.y)) {
+                  return null;
+                }
+
+                const rows = [...new Set([bottomRule.y, ...separators, headerRule.y, topRule.y])].sort((a, b) => a - b);
+
+                const group = createGroup({
+                  edges: frame.flatMap(rule => rule.edges),
+                  rectangles: [],
+                  coordinates: frameBlocks,
+                  tolerance: Infinity,
+                  assuredRows: rows,
+                  assuredCols: cols,
+                })[0];
+
+                if (!group) {
+                  return null;
+                }
+
+                Object.assign(group, {
+                  rows,
+                  cols,
+                  x: [cols[0], cols[cols.length - 1]],
+                  y: [rows[0], rows[rows.length - 1]],
+                  synthesizedRows: separators,
+                  headerRows: {
+                    [`${topRule.y}-${headerRule.y}`]: (group.coordinates || []).filter(
+                      (block: any) => block.y > headerRule.center
+                    ),
+                  },
+                });
+
+                DEBUG_LOG &&
+                  console.error('[RULE-FRAMED TABLE]', {
+                    columns: cols.length - 1,
+                    bodyLines: bands.length,
+                    top: +topRule.y.toFixed(2),
+                    bottom: +bottomRule.y.toFixed(2),
+                  });
+
+                return group;
+              };
+
+              return runs
+                .filter(run => run.length === RULES_IN_FRAME)
+                .map(frame => recoverFrame(frame))
+                .filter(Boolean);
+            }
+
+            function recoverSegmentedRuleTables(options: {
+              coordinates: any[];
+              tableGroups: any[];
+            }): Array<{ group: any; replaces: any[] }> {
+              const { coordinates, tableGroups } = options;
+              const AXIS_TOLERANCE = 1.5;
+              const MAX_SEGMENT_GAP = 3;
+              const MIN_SEGMENTS = 4;
+              const MIN_GRID_RULES = 3;
+              const MIN_BORDER_SUPPORT = 3;
+              const MIN_INNER_BORDERS = 3;
+              const MIN_RULE_COVERAGE = 0.8;
+              const MIN_DATA_CELLS = 3;
+              const MIN_DATA_LINES_TO_SPLIT = 2;
+              const MAX_TAIL_GAP_IN_LINES = 2.5;
+              const MAX_COVERED_SHARE = 0.6;
+              const BOX_TOLERANCE = 2;
+              const MIN_INDENT_SHIFT = 0.5; // in line heights
+
+              type RuleRow = {
+                center: number;
+                y: number;
+                left: number;
+                right: number;
+                intervals: Array<[number, number]>;
+                edges: any[];
+              };
+              type Box = { left: number; right: number; bottom: number; top: number };
+
+              const average = (values: number[]): number => values.reduce((sum, value) => sum + value, 0) / values.length;
+              const median = (values: number[]): number => {
+                const sorted = [...values].sort((first, second) => first - second);
+                return sorted[Math.floor(sorted.length / 2)];
+              };
+
+              // ---- horizontal rules grouped by their axis; every rule keeps its segments ----
+              const ruleRows: RuleRow[] = [];
+              edges.forEach((edge: any) => {
+                const isRule =
+                  [edge.x, edge.y, edge.width, edge.height].every(Number.isFinite) &&
+                  isVisibleVector(edge) &&
+                  !edge['_isFakeLine'] &&
+                  edge.height < lineMaxWidth &&
+                  edge.width > lineMaxWidth;
+                if (!isRule) {
+                  return;
+                }
+
+                const center = edge.y + edge.height / 2;
+                let rule = ruleRows.find(item => Math.abs(item.center - center) <= AXIS_TOLERANCE);
+                if (!rule) {
+                  rule = { center, y: edge.y, left: Infinity, right: -Infinity, intervals: [], edges: [] };
+                  ruleRows.push(rule);
+                }
+                rule.y = Math.min(rule.y, edge.y);
+                rule.left = Math.min(rule.left, edge.x);
+                rule.right = Math.max(rule.right, edge.x + edge.width);
+                rule.intervals.push([edge.x, edge.x + edge.width]);
+                rule.edges.push(edge);
+              });
+
+              /** Junctions of neighbouring segments: a rule drawn cell by cell has a cell border at every junction. */
+              const getBreakpoints = (rule: RuleRow): number[] => {
+                const segments = [...rule.intervals].sort((first, second) => first[0] - second[0]);
+                const points: number[] = [];
+                let end = segments[0][1];
+                for (let index = 1; index < segments.length; index++) {
+                  const [from, to] = segments[index];
+                  const gap = from - end;
+                  if (gap >= -1 && gap <= MAX_SEGMENT_GAP) {
+                    points.push((end + from) / 2);
+                  }
+                  end = Math.max(end, to);
+                }
+                return points;
+              };
+
+              const gridRules = ruleRows
+                .filter(
+                  rule =>
+                    rule.intervals.length >= MIN_SEGMENTS &&
+                    getCoveredLength(rule.intervals) >= (rule.right - rule.left) * MIN_RULE_COVERAGE,
+                )
+                .sort((first, second) => second.center - first.center);
+              if (gridRules.length < MIN_GRID_RULES) {
+                return [];
+              }
+
+              // ---- column borders: x positions shared by several rules (junctions and rule ends) ----
+              const candidates: Array<{ x: number; ruleIndex: number }> = [];
+              gridRules.forEach((rule, ruleIndex) => {
+                [...getBreakpoints(rule), rule.left, rule.right].forEach(x => candidates.push({ x, ruleIndex }));
+              });
+              candidates.sort((first, second) => first.x - second.x);
+
+              const clusters: Array<{ xs: number[]; rules: Set<number> }> = [];
+              candidates.forEach(candidate => {
+                const last = clusters[clusters.length - 1];
+                if (last && candidate.x - last.xs[0] <= AXIS_TOLERANCE) {
+                  last.xs.push(candidate.x);
+                  last.rules.add(candidate.ruleIndex);
+                } else {
+                  clusters.push({ xs: [candidate.x], rules: new Set([candidate.ruleIndex]) });
+                }
+              });
+              const sharedBorders = clusters.filter(cluster => cluster.rules.size >= MIN_BORDER_SUPPORT).map(cluster => average(cluster.xs));
+
+              const tableLeft = Math.min(...gridRules.map(rule => rule.left));
+              const tableRight = Math.max(...gridRules.map(rule => rule.right));
+              const innerBorders = sharedBorders.filter(x => x > tableLeft + MAX_SEGMENT_GAP && x < tableRight - MAX_SEGMENT_GAP);
+              if (innerBorders.length < MIN_INNER_BORDERS) {
+                return [];
+              }
+              const cols = [tableLeft, ...innerBorders, tableRight];
+              const dataLeft = cols[1];
+
+              // ---- text ----
+              /**
+ * Lines of one block that start at different indents are rows of different outline levels,
+ * not one wrapped cell ("Outlays:" glued to "Appropriated …" by the extractor).
+ */
+              const isStackedRows = (block: any, lines: BlockLine[]): boolean => {
+                if (lines.length < 2) {
+                  return false;
+                }
+                const baselines = lines.map(line => line.baseline);
+                const lineHeight = Math.max(block.height - (Math.max(...baselines) - Math.min(...baselines)), 1);
+                const lefts = lines.map(line => line.left);
+                return Math.max(...lefts) - Math.min(...lefts) > lineHeight * MIN_INDENT_SHIFT;
+              };
+
+              const textBlocks = coordinates
+                .filter(
+                  (block: any) =>
+                    !!block?.str?.trim() &&
+                    !block.images?.length &&
+                    [block.x, block.y, block.width, block.height].every(Number.isFinite) &&
+                    isHorizontalText(block),
+                )
+                .flatMap((block: any) => {
+                  const lines = getBlockLines(block);
+                  return isStackedRows(block, lines) ? blockToLineBlocks(block, lines) : [block];
+                });
+              const isMultiLine = (block: any): boolean => String(block.str).trim().includes('\n');
+              const getCenterX = (block: any): number => block.x + block.width / 2;
+              const isInsideColumns = (block: any): boolean =>
+                getCenterX(block) >= tableLeft - BOX_TOLERANCE && getCenterX(block) <= tableRight + BOX_TOLERANCE;
+
+
+              /** A data line carries several cells to the right of the first column. */
+              const isDataLine = (line: TextLine): boolean =>
+                line.blocks.filter(block => getCenterX(block) > dataLeft).length >= MIN_DATA_CELLS;
+
+              const getBandLines = (upperY: number, lowerY: number): TextLine[] =>
+                buildTextLines(textBlocks.filter(block => !isMultiLine(block) && isInsideColumns(block) && block.y > lowerY && block.y < upperY));
+
+              /** Text lines below the last rule that still continue the table. */
+              const getTailLines = (bottomRule: RuleRow): TextLine[] => {
+                const lines = buildTextLines(
+                  textBlocks.filter(block => !isMultiLine(block) && isInsideColumns(block) && block.y < bottomRule.center),
+                );
+                const tail: TextLine[] = [];
+                let previousBottom = bottomRule.center;
+
+                for (let index = 0; index < lines.length; index++) {
+                  const line = lines[index];
+                  const next = lines[index + 1];
+                  if (previousBottom - line.top > line.height * MAX_TAIL_GAP_IN_LINES) {
+                    break;
+                  }
+                  const continuesTable =
+                    isDataLine(line) ||
+                    (!!next && isDataLine(next) && line.bottom - next.top <= next.height * MAX_TAIL_GAP_IN_LINES);
+                  if (!continuesTable) {
+                    break;
+                  }
+                  tail.push(line);
+                  previousBottom = line.bottom;
+                }
+                return tail;
+              };
+
+              // ---- runs of grid rules: a band without tabular text separates two tables ----
+              const runs: RuleRow[][] = [];
+              gridRules.forEach(rule => {
+                const run = runs[runs.length - 1];
+                const bandIsTabular = !!run && getBandLines(run[run.length - 1].center, rule.center).some(isDataLine);
+                if (run && bandIsTabular) {
+                  run.push(rule);
+                } else {
+                  runs.push([rule]);
+                }
+              });
+
+              const verticalRules = edges.filter(
+                (edge: any) =>
+                  [edge.x, edge.y, edge.width, edge.height].every(Number.isFinite) &&
+                  isVisibleVector(edge) &&
+                  !edge['_isFakeLine'] &&
+                  edge.width < lineMaxWidth &&
+                  edge.height > lineMaxWidth,
+              );
+
+              const getBox = (group: any): Box | null =>
+                group?.x?.length === 2 && group?.y?.length === 2
+                  ? { left: group.x[0], right: group.x[1], bottom: group.y[0], top: group.y[1] }
+                  : null;
+              const getArea = (box: Box): number => Math.max(0, box.right - box.left) * Math.max(0, box.top - box.bottom);
+              const getOverlap = (first: Box, second: Box): number =>
+                getArea({
+                  left: Math.max(first.left, second.left),
+                  right: Math.min(first.right, second.right),
+                  bottom: Math.max(first.bottom, second.bottom),
+                  top: Math.min(first.top, second.top),
+                });
+              const isInside = (inner: Box, outer: Box): boolean =>
+                inner.left >= outer.left - BOX_TOLERANCE &&
+                inner.right <= outer.right + BOX_TOLERANCE &&
+                inner.bottom >= outer.bottom - BOX_TOLERANCE &&
+                inner.top <= outer.top + BOX_TOLERANCE;
+
+              const recoverRun = (run: RuleRow[]): { group: any; replaces: any[] } | null => {
+                const topRule = run[0];
+                const bottomRule = run[run.length - 1];
+
+                // partial rules (e.g. a rule under a spanning header cell) are row borders too
+                const innerRules = ruleRows.filter(
+                  row =>
+                    !run.includes(row) &&
+                    row.center < topRule.center - AXIS_TOLERANCE &&
+                    row.center > bottomRule.center + AXIS_TOLERANCE &&
+                    row.right > tableLeft &&
+                    row.left < tableRight,
+                );
+                const rulesInRun = [...run, ...innerRules].sort((first, second) => second.center - first.center);
+
+                const multiLineBlocks = textBlocks.filter(
+                  block => isMultiLine(block) && isInsideColumns(block) && block.y < topRule.center && block.y + block.height > bottomRule.center,
+                );
+
+
+                const getLeadingHeaderRows = (headerRows: Record<string, any[]>, topY: number): Record<string, any[]> => {
+                  const ranges = Object.keys(headerRows)
+                    .map(key => {
+                      const [first, second] = key.split('-').map(Number);
+                      return { key, top: Math.max(first, second), bottom: Math.min(first, second) };
+                    })
+                    .sort((first, second) => second.top - first.top);
+
+                  const leading: Record<string, any[]> = {};
+                  let edge = topY;
+                  for (const range of ranges) {
+                    if (Math.abs(range.top - edge) > lineMaxWidth) {
+                      break;
+                    }
+                    leading[range.key] = headerRows[range.key];
+                    edge = range.bottom;
+                  }
+                  return leading;
+                };
+
+                // a ruled band holding several data lines is several rows: every text line is a row
+                const bandSeparators: number[] = [];
+                rulesInRun.slice(0, -1).forEach((upper, index) => {
+                  const lines = getBandLines(upper.center, rulesInRun[index + 1].center);
+                  if (lines.filter(isDataLine).length >= MIN_DATA_LINES_TO_SPLIT) {
+                    bandSeparators.push(...getLineSeparators(lines, multiLineBlocks));
+                  }
+                });
+
+                // lines under the last rule that continue the table
+                const tail = getTailLines(bottomRule);
+                const tailSeparators = getLineSeparators(tail, multiLineBlocks);
+                const tailBoundary: number[] = [];
+                if (tail.length) {
+                  const lastLine = tail[tail.length - 1];
+                  const pitches = tail.slice(1).map((line, index) => tail[index].baseline - line.baseline);
+                  const pad = pitches.length ? Math.max((median(pitches) - lastLine.height) / 2, 1) : Math.max(lastLine.height * 0.5, 1);
+                  tailBoundary.push(lastLine.bottom - pad);
+                }
+
+                const rows = [
+                  ...new Set([...rulesInRun.map(rule => rule.y), ...bandSeparators, ...tailSeparators, ...tailBoundary].map(value => +value.toFixed(3))),
+                ].sort((first, second) => first - second);
+                const box: Box = { left: tableLeft, right: tableRight, bottom: rows[0], top: topRule.y };
+
+                // the normal pipeline wins whenever it already produced a table here
+                const related = tableGroups
+                  .map(group => ({ group, box: getBox(group) }))
+                  .filter((item): item is { group: any; box: Box } => !!item.box && getOverlap(item.box, box) > 0);
+                if (related.some(item => getOverlap(item.box, box) / getArea(box) >= MAX_COVERED_SHARE)) {
+                  return null;
+                }
+                if (related.some(item => !isInside(item.box, box))) {
+                  return null;
+                }
+
+                // rules between cells without vertical rules only: otherwise the regular grid detection applies
+                const hasInnerVerticalRules = verticalRules.some((edge: any) => {
+                  const x = edge.x + edge.width / 2;
+                  return x > box.left + BOX_TOLERANCE && x < box.right - BOX_TOLERANCE && edge.y < box.top && edge.y + edge.height > box.bottom;
+                });
+                if (hasInnerVerticalRules) {
+                  return null;
+                }
+
+                const blocks = textBlocks.filter(
+                  block => isInsideColumns(block) && block.y >= box.bottom - AXIS_TOLERANCE && block.y < topRule.center,
+                );
+                if (buildTextLines(blocks.filter(block => !isMultiLine(block))).filter(isDataLine).length < MIN_DATA_LINES_TO_SPLIT) {
+                  return null;
+                }
+
+                const group = createGroup({
+                  edges: rulesInRun.flatMap(rule => rule.edges),
+                  rectangles: [],
+                  coordinates: blocks,
+                  tolerance: Infinity,
+                  assuredRows: rows,
+                  assuredCols: cols,
+                })[0];
+                if (!group) {
+                  return null;
+                }
+
+                const synthesizedRows = [...bandSeparators, ...tailSeparators];
+                Object.assign(group, {
+                  rows,
+                  cols,
+                  x: [cols[0], cols[cols.length - 1]],
+                  y: [rows[0], rows[rows.length - 1]],
+                  synthesizedRows,
+                  // rows drawn cell by cell are borders over the whole width, also where a cell is not stroked (label column)
+                  fullWidthRuleRows: run.map(rule => rule.y),
+                  isSegmentedRuleTable: true,
+                });
+                group.headerRows = getLeadingHeaderRows(
+                  determineHeaderRows({
+                    coordinates: group.coordinates || [],
+                    edges: group.edges || [],
+                    rectangles: group.rectangles || [],
+                    rows: [...rows],
+                    cols: [...cols],
+                    lineMaxWidth,
+                    separatorRows: synthesizedRows,
+                  }),
+                  rows[rows.length - 1],
+                );
+
+                DEBUG_LOG &&
+                  console.error('[SEGMENTED RULE TABLE]', {
+                    columns: cols.length - 1,
+                    rows: rows.length - 1,
+                    rules: rulesInRun.length,
+                    bandSeparators: bandSeparators.length,
+                    tailLines: tail.length,
+                    replacedGroups: related.length,
+                    headerRows: Object.keys(group.headerRows),
+                  });
+
+                return { group, replaces: related.map(item => item.group) };
+              };
+
+              return runs
+                .filter(run => run.length >= MIN_GRID_RULES)
+                .map(recoverRun)
+                .filter((recovery): recovery is { group: any; replaces: any[] } => !!recovery);
             }
 
             function getBlockHorizontalExtent(block: any): { left: number; right: number } {
@@ -11901,8 +14151,216 @@ export function init({
               return borders;
             }
 
+            /**
+ * Text extents of the columns: cells of one column overlap horizontally, so overlapping
+ * extents form one column.
+ */
+            function getTextColumnExtents(blocks: any[]): Array<{ left: number; right: number }> {
+              const extents = blocks
+                .filter((block: any) => block?.str?.trim())
+                .map(getBlockHorizontalExtent)
+                .filter((extent) => Number.isFinite(extent.left) && Number.isFinite(extent.right))
+                .sort((first, second) => first.left - second.left);
+
+              const columns: Array<{ left: number; right: number }> = [];
+
+              extents.forEach((extent) => {
+                const last = columns[columns.length - 1];
+
+                if (last && extent.left <= last.right) {
+                  last.right = Math.max(last.right, extent.right);
+                } else {
+                  columns.push({ ...extent });
+                }
+              });
+
+              return columns;
+            }
+
+            function getColumnBorders(columns: Array<{ left: number; right: number }>, left: number, right: number): number[] {
+              return [
+                left,
+                ...columns.slice(1).map((column, index) => (columns[index].right + column.left) / 2),
+                right,
+              ];
+            }
+
+            /**
+ * A table structured by horizontal rules only has no vertical rules to take columns from, and the
+ * text edges of the header (titles of different widths) cut the grid into slivers. The columns are
+ * taken from the body text, where cells of one column really line up; header cells that cross
+ * a border then become spans.
+ */
+            function inferColumnsFromBodyText(group: any, pageGroup: any, lineMaxWidth: number): any {
+              const MIN_BODY_BLOCKS = 6;
+              const MIN_COLUMNS = 3;
+              const MIN_RULED_ROWS = 2;
+              const RULE_COVERAGE = 0.8;
+
+              const skip = (reason: string, details: Record<string, unknown> = {}): any => {
+                DEBUG_LOG && console.error('[BODY TEXT COLUMNS SKIPPED]', reason, details);
+                return group;
+              };
+
+              if (!group?.cols?.length || !group?.coordinates?.length || !group?.rows?.length) {
+                return skip('empty group');
+              }
+
+              if (group.isPanelTable) {
+                return skip('panel table');
+              }
+
+              if (group.cols.length < 4) {
+                return skip('few columns', { columns: group.cols.length - 1 });
+              }
+
+              if (!Object.keys(group.headerRows || {}).length) {
+                return skip('no header');
+              }
+
+              const cols: number[] = [...group.cols].sort((first: number, second: number) => first - second);
+              const left = cols[0];
+              const right = cols[cols.length - 1];
+              const tableTop = Math.max(...group.rows);
+              const tableBottom = Math.min(...group.rows);
+              const outerPad = lineMaxWidth * 1.3;
+              const isInner = (x: number): boolean => x > left + outerPad && x < right - outerPad;
+
+              // The rules of the page count as well: a group does not always keep its own outer rules.
+              const rules = [...(group.edges || []), ...(pageGroup?.edges || [])];
+
+              const ruledRows = group.rows.filter(
+                (y: number) => getHorizontalRuleCoverage(rules, y, left, right) >= RULE_COVERAGE
+              );
+
+              if (ruledRows.length < MIN_RULED_ROWS) {
+                return skip('not enough horizontal rules', { ruledRows: ruledRows.length });
+              }
+
+              // A vertical rule or a fill band inside the table already defines its columns.
+              const hasInnerVerticalRule = rules.some(
+                (edge: any) =>
+                  isVisibleVector(edge) &&
+                  !edge['_isFakeLine'] &&
+                  edge.width < lineMaxWidth &&
+                  edge.height > lineMaxWidth &&
+                  isInner(edge.x + edge.width / 2) &&
+                  edge.y < tableTop &&
+                  edge.y + edge.height > tableBottom
+              );
+
+              if (hasInnerVerticalRule || (group.rectanglesCols || []).some(isInner)) {
+                return skip('inner vertical rule or fill band');
+              }
+
+              const headerBoundaries = Object.keys(group.headerRows)
+                .flatMap((key: string) => key.split('-').map(Number))
+                .filter(Number.isFinite);
+              const headerBottom = Math.min(...headerBoundaries);
+
+              const bodyBlocks = group.coordinates.filter(
+                (block: any) =>
+                  !!block?.str?.trim() &&
+                  !block.images?.length &&
+                  [block.x, block.y, block.width].every(Number.isFinite) &&
+                  isHorizontalText(block) &&
+                  block.y < headerBottom &&
+                  block.y >= tableBottom - lineMaxWidth
+              );
+
+              if (bodyBlocks.length < MIN_BODY_BLOCKS) {
+                return skip('few body blocks', { bodyBlocks: bodyBlocks.length });
+              }
+
+              // The grid is left alone when every column already holds body text.
+              const occupiedColumns = new Set<number>(
+                bodyBlocks
+                  .map((block: any) => getBlockColumnIndex(cols, block.x))
+                  .filter((index: number) => index >= 0)
+              );
+
+              if (occupiedColumns.size >= cols.length - 1) {
+                return skip('columns hold body text', { columns: cols.length - 1 });
+              }
+
+              const columns = getTextColumnExtents(bodyBlocks);
+
+              if (columns.length < MIN_COLUMNS) {
+                return skip('few text columns', { columns: columns.length });
+              }
+
+              const bodyBorders = getColumnBorders(columns, left, right);
+
+              if (bodyBorders.length >= cols.length) {
+                return skip('no better columns', { inferred: columns.length });
+              }
+
+              // A header cell lying inside one column belongs to it even when it sticks out of the body text of that
+              // column (a centred header is wider than its numbers): it moves the border, otherwise the header cell
+              // would be cut between two columns. A cell that crosses a border is a span and does not count.
+              const HEADER_TOUCH = 1.5;
+              const headerTop = Math.max(...headerBoundaries);
+
+              group.coordinates.forEach((block: any) => {
+                const isHeaderBlock =
+                  !!block?.str?.trim() &&
+                  [block.x, block.y, block.width].every(Number.isFinite) &&
+                  isHorizontalText(block) &&
+                  block.y >= headerBottom &&
+                  block.y <= headerTop;
+
+                if (!isHeaderBlock) {
+                  return;
+                }
+
+                const extent = getBlockHorizontalExtent(block);
+                const crossesBorder = bodyBorders
+                  .slice(1, -1)
+                  .some((border) => extent.left < border - HEADER_TOUCH && extent.right > border + HEADER_TOUCH);
+
+                if (crossesBorder) {
+                  return;
+                }
+
+                const center = (extent.left + extent.right) / 2;
+                const index = bodyBorders.findIndex((border, position) => center >= border && center < bodyBorders[position + 1]);
+
+                if (index >= 0) {
+                  columns[index].left = Math.min(columns[index].left, extent.left);
+                  columns[index].right = Math.max(columns[index].right, extent.right);
+                }
+              });
+
+              const isOrdered = columns.every((column, index) => index === 0 || columns[index - 1].right < column.left);
+              const borders = isOrdered ? getColumnBorders(columns, left, right) : bodyBorders;
+
+              group.cols = borders;
+              group.headerRows = determineHeaderRows({
+                coordinates: group.coordinates || [],
+                edges: group.edges || [],
+                rectangles: group.rectangles || [],
+                rows: [...group.rows],
+                cols: group.cols,
+                lineMaxWidth,
+                separatorRows: group.synthesizedRows || [],
+              });
+
+              DEBUG_LOG &&
+                console.error('[BODY TEXT COLUMNS]', {
+                  before: cols.length - 1,
+                  after: borders.length - 1,
+                  borders: borders.map((value: number) => +value.toFixed(2)),
+                });
+
+              return group;
+            }
+
+
             function createGroup(options) {
               let { edges, rectangles, coordinates, tolerance, assuredRows, assuredCols } = options;
+
+              DEBUG_LOG && console.error('[CREATE GROUP]', { coordinates: coordinates.length, tolerance, assuredRows: assuredRows?.length ?? 0 });
+
               let groups = [];
 
               //priority 1
@@ -11928,6 +14386,14 @@ export function init({
 
                 group['assuredRows'] = assuredRows || [...new Set(mergeCoordinates([...group['edgesRows'], ...group['rectanglesRows']].sort((a, b) => a - b), group['edgesRows'], { averageMerge: true, threshold: lineMaxWidth }))];
                 group['assuredCols'] = assuredCols || [...new Set(mergeCoordinates([...group['edgesCols'], ...group['rectanglesCols']].sort((a, b) => a - b), group['edgesCols'], { averageMerge: true, threshold: lineMaxWidth }))];
+
+                // после объявления assuredRows / assuredCols для группы
+                DEBUG_LOG &&
+                  tolerance !== Infinity &&
+                  console.error('[CREATE ROWS 0: assured]', {
+                    edgesRowsMin: Math.min(...(group['edgesRows'] || [])),
+                    assuredRowsMin: Math.min(...group['assuredRows']),
+                  });
 
                 // A group without vertical lines—the columns found based on alignment act as vertical boundaries
                 if (
@@ -11965,6 +14431,14 @@ export function init({
 
                 let alias = group['alias'] = {};
                 group['rows'] = mergeCoordinates([...(group['rows'] || []), ...(group['assuredRows'] || [])].sort((a, b) => a - b), group['assuredRows'], { averageMerge: true, threshold: lineMaxWidth });
+
+                DEBUG_LOG &&
+                  tolerance !== Infinity &&
+                  console.error('[CREATE ROWS 1: merged]', {
+                    rowsMin: Math.min(...group['rows']),
+                    rowsCount: group['rows'].length,
+                  });
+
                 let handledRows = getHandledGridItems({
                   gridItems: group['rows'] || [],
                   gridItemsType: 'rows',
@@ -11976,6 +14450,14 @@ export function init({
                 }
                 alias['rows'] = handledRows.alias;
                 group['rows'] = handledRows.gridItems;
+
+                DEBUG_LOG &&
+                  tolerance !== Infinity &&
+                  console.error('[CREATE ROWS 2: handled]', {
+                    rowsMin: Math.min(...group['rows']),
+                    rowsCount: group['rows'].length,
+                  });
+
                 group['paddingSize'] = handledRows.paddingSize;
 
                 //fake edges
@@ -12142,8 +14624,13 @@ export function init({
               let gridItemsPairs = {};
               let alias = {};
               let paddingBorders = [];
-              let paddingSizes = [];
-              let paddingSize = 0;
+              let paddingSizes: number[] = [];
+              let cachedPaddingSize: number | undefined; // undefined means "stale": recomputed on the next read
+
+              const addPaddingSize = (size: number): void => {
+                paddingSizes.push(size);
+                cachedPaddingSize = undefined;
+              };
               let modeTextHeight = findMod(coordinates.map(item => item.height));
               // Rows below the lowest assured border (drawn rule or band edge) have no
               // geometric evidence: typical for a ruled header followed by a body without
@@ -12161,7 +14648,7 @@ export function init({
                 let secondLine = cur[gridItemsType === 'cols' ? 'x' : 'y'];
                 let firstLine = gridItems?.[findClosestIndex(gridItems, secondLine, modeTextHeight * 2)];
                 let diffTolerance = 0;
-                if (firstLine) {
+                if (Number.isFinite(firstLine)) {
                   let diff = Math.abs(firstLine - secondLine);
                   if (diff > diffTolerance) {
                     prev.push(diff);
@@ -12200,7 +14687,13 @@ export function init({
                   const secondBorder = gridItems[secondBorderIndex];
 
                   //Skipping incorrect pairs
-                  if (!(firstBorder && secondBorder) || (firstBorder === secondBorder)) {
+                  // 0 is a valid coordinate: after the page rotation the lowest table border
+                  // sits exactly on y = 0. Only missing / non-numeric borders must stop pairing.
+                  if (
+                    !Number.isFinite(firstBorder) ||
+                    !Number.isFinite(secondBorder) ||
+                    firstBorder === secondBorder
+                  ) {
                     break;
                   }
 
@@ -12316,12 +14809,12 @@ export function init({
                         let newSecondBorder = paddingBorders[secondIndex];
 
                         if (distances[firstIndex + 1] > maxDistance) {
-                          let aliasValue = newFirstBorder + paddingSize;
+                          let aliasValue = newFirstBorder + getPaddingSize();
                           updateAlias([newFirstBorder], alias, aliasValue);
                         }
 
                         if ((distances[secondIndex] > maxDistance) && newFirstBorder != newSecondBorder) {
-                          let aliasValue = newSecondBorder - paddingSize;
+                          let aliasValue = newSecondBorder - getPaddingSize();
                           updateAlias([newSecondBorder], alias, aliasValue);
                         }
 
@@ -12346,8 +14839,8 @@ export function init({
                           let keys = Object.keys(gridItemsPairs[firstBorder] || {});
                           if (!isLastBorder && keys.length && !isAssuredBorder) {
                             updateAlias([secondBorder], alias, (+keys[keys.length - 1] + secondBorder) / 2);
-                            paddingSizes.push(Number(secondBorder) - Number(keys[keys.length - 1]));
-                            paddingSize = getPaddingSize();
+
+                            addPaddingSize(Number(secondBorder) - Number(keys[keys.length - 1]));
                           }
                         }
 
@@ -12365,8 +14858,7 @@ export function init({
                     }
                   } else {
                     addPaddingBorders(paddingBorders, firstBorder, secondBorder);
-                    paddingSizes.push(secondBorder - firstBorder);
-                    paddingSize = getPaddingSize();
+                    addPaddingSize(secondBorder - firstBorder);
                   }
                 }
               }
@@ -12387,20 +14879,26 @@ export function init({
               }, []);
 
               function getPaddingSize() {
-                let paddingMode = +findMod([...paddingSizes, ...coordinatePaddings]);
-                let paddingSize = findAverage([...paddingSizes, ...coordinatePaddings].filter(item => item <= paddingMode));
-                return paddingSize;
+                if (cachedPaddingSize === undefined) {
+                  const samples = [...paddingSizes, ...coordinatePaddings];
+                  const paddingMode = +findMod(samples);
+
+                  cachedPaddingSize = findAverage(samples.filter(item => item <= paddingMode));
+                }
+
+                return cachedPaddingSize;
               }
 
-              paddingSize = getPaddingSize();
+
+              const paddingSize = getPaddingSize();
+
               gridItems = updateGridItems(gridItems, alias, assuredGridItems, paddingSize || null).sort((a: any, b: any) => a - b);
 
-              return {
-                gridItems,
-                alias,
-                paddingSize,
-              };
+              DEBUG_LOG && console.error('[GRID ITEMS]', { type: gridItemsType, items: gridItems.length, paddingSizes: paddingSizes.length });
+
+              return { gridItems, alias, paddingSize };
             }
+
 
             //Function for calculating the value of alias
             function calculateAliasValue(paddingBorders, assuredGridItems) {
@@ -12428,7 +14926,7 @@ export function init({
             //Function for updating alias
             function updateAlias(paddingBorders, alias, aliasValue) {
               paddingBorders.forEach(item => {
-                if (!alias[item] && aliasValue && (item != aliasValue)) {
+                if (alias[item] === undefined && Number.isFinite(aliasValue) && item != aliasValue) {
                   alias[item] = aliasValue;
                 }
               });
@@ -12470,7 +14968,7 @@ export function init({
                 let currentAlias = alias[item];
                 let value;
                 let isAssuredBorder = assuredGridItems.includes(item);
-                if (currentAlias) {
+                if (currentAlias !== undefined) {
                   value = currentAlias;
                 } else {
                   if (!isAssuredBorder) {
@@ -12759,12 +15257,7 @@ export function init({
 
           //Function for generating virtual edges
           function generateVirtualEdges(options) {
-            let {
-              cols, rows, coordinates, assuredEdges, lineMaxWidth,
-              paddingSize, headerRows,
-              protectedRows = [],
-              leaderBoundaries = []
-            } = options;
+            let { cols, rows, coordinates, assuredEdges, lineMaxWidth, paddingSize, headerRows, protectedRows = [], leaderBoundaries = [], textRowBands = [], spanningTextBands = [] } = options;
             cols = [...cols].sort((a, b) => a - b);
             rows = [...rows].sort((a, b) => a - b);
             let verticalAssuredEdges = [];
@@ -13327,6 +15820,27 @@ export function init({
                 : null;
             }
 
+            // Column borders drawn only in some rows (a boxed header over an unboxed body) are still grid borders
+            // in the rows split by text lines: only text crossing them may remove them there.
+            const gridBorderXs: number[] = verticalAssuredEdges.filter(edge => !edge['_isFakeLine']).map(edge => edge.x);
+            const gridBorderTolerance = Math.max(borderSize * 3, 1.5);
+            const keepsGridBorder = (x: number, rowBottom: number, rowTop: number): boolean =>
+              gridBorderXs.some(borderX => Math.abs(borderX - x) <= gridBorderTolerance) &&
+              textRowBands.some(band => rowBottom >= band.bottom - 0.5 && rowTop <= band.top + 0.5);
+
+            // A band closed by rules with running text and no real inner vertical is one cell over the whole width.
+            const spanningLeft = Math.min(...cols);
+            const spanningRight = Math.max(...cols);
+            const spanningTolerance = Math.max(borderSize * 3, 1.5);
+            const innerRealVerticals = verticalAssuredEdges.filter(
+              edge => !edge['_isFakeLine'] && edge.x > spanningLeft + spanningTolerance && edge.x < spanningRight - spanningTolerance,
+            );
+            const isSpanningTextRow = (rowBottom: number, rowTop: number): boolean =>
+              spanningTextBands.some(band => rowBottom >= band.bottom - 0.5 && rowTop <= band.top + 0.5) &&
+              !innerRealVerticals.some(
+                edge => Math.min(edge.y + edge.height, rowTop) - Math.max(edge.y, rowBottom) > spanningTolerance,
+              );
+
             const verticalBlockers = coordinates.filter(
               (_, k) => uniqueArr(verticalIntersectorsByCoordinate[k], 'x').length > 2
             );
@@ -13342,6 +15856,11 @@ export function init({
                 let y = rows[j];
                 let edge = { x: x, y: y, width: borderSize, height: nextY - y };
                 let isIntersectingTextBlock = false;
+
+                if (!isOuterBoundary && isSpanningTextRow(y, nextY)) {
+                  deletedEdges.push(edge);
+                  continue;
+                }
 
                 // Does not depend on textBlock; count once per edge
                 let relatedAssuredEdge = getRelatedAssuredEdge(edge, verticalAssuredEdges);
@@ -13401,7 +15920,7 @@ export function init({
                   deletedEdges.push(edge);
                 }
 
-                if (!isProtectedEdge) {
+                if (!isProtectedEdge && !keepsGridBorder(x, y, nextY)) {
                   for (const textBlock of verticalBlockers) {
                     const edgeOnSameAxis = (
                       checkRectangleRanges(edge, { y: [textBlock.y, textBlock.y + textBlock.height] }, { axis: 'y', strict: true, strictIntersecting: true }) as any
@@ -13961,8 +16480,10 @@ export function init({
               lineMaxWidth,
               paddingSize: tableGroup.paddingSize,
               headerRows: tableGroup.headerRows,
-              protectedRows: tableGroup.synthesizedRows || [],
-              leaderBoundaries: tableGroup.leaderBoundaries || []
+              protectedRows: [...(tableGroup.synthesizedRows || []), ...(tableGroup.fullWidthRuleRows || [])],
+              leaderBoundaries: tableGroup.leaderBoundaries || [],
+              textRowBands: tableGroup.textRowBands || [],
+              spanningTextBands: tableGroup.spanningTextBands || [],
               //threshold
             });
 
@@ -14237,6 +16758,26 @@ export function init({
 
                     mergeColumnCells(col, row, row + 1);
                     DEBUG_LOG && console.error('[HEADER ROW SPAN: MISSING RULE]', { col, row });
+                  }
+                } else if (col === 0 && headerRowCount >= 2) {
+                  // The empty top-left corner of a multi-row header spans all its rows when no rule divides them.
+                  let free = true;
+
+                  for (let row = 0; row < headerRowCount && free; row++) {
+                    const key = `${row}-${col}`;
+
+                    if (merges[key] || mergeAlias[key]) {
+                      free = false;
+                    }
+
+                    if (row > 0 && hasRuleAt(horizons[row].y, col)) {
+                      free = false;
+                    }
+                  }
+
+                  if (free) {
+                    mergeColumnCells(col, 0, headerRowCount - 1);
+                    DEBUG_LOG && console.error('[HEADER CORNER SPAN]', { rows: headerRowCount });
                   }
                 }
               }
@@ -14558,6 +17099,214 @@ export function init({
                 }
               });
 
+            }
+
+            function inferGroupedHeaderSpans(options: {
+              tableGroup: any;
+              verticles: any[];
+              horizons: any[];
+              merges: Record<string, any>;
+              mergeAlias: Record<string, string>;
+              lineMaxWidth: number;
+            }): void {
+              const { tableGroup, verticles, horizons, merges, mergeAlias, lineMaxWidth } = options;
+              const MAX_LABEL_ROW = 2;
+              const rowsCount = horizons.length - 1;
+              const colsCount = verticles.length - 1;
+
+              if (rowsCount < 3 || colsCount < 6) {
+                return;
+              }
+
+              const borders: number[] = verticles.map((vertical: any) => vertical.x);
+
+              const findColumn = (x: number): number => {
+                for (let col = 0; col < colsCount; col++) {
+                  if (x >= verticles[col].x && x < verticles[col + 1].x) {
+                    return col;
+                  }
+                }
+                return -1;
+              };
+
+              const findRow = (y: number): number => {
+                for (let row = 0; row < rowsCount; row++) {
+                  if (y <= horizons[row].y && y > horizons[row + 1].y) {
+                    return row;
+                  }
+                }
+                return -1;
+              };
+
+              const getVisibleExtent = (block: any): { left: number; right: number } => {
+                const glyphs = (block.chars || []).filter(
+                  (glyph: any) =>
+                    glyph &&
+                    typeof glyph === 'object' &&
+                    typeof glyph.unicode === 'string' &&
+                    glyph.unicode.trim() &&
+                    Number.isFinite(glyph.x) &&
+                    Number.isFinite(glyph.charWidth),
+                );
+                if (!glyphs.length) {
+                  return { left: block.x, right: block.x + block.width };
+                }
+                return {
+                  left: Math.min(...glyphs.map((glyph: any) => glyph.x)),
+                  right: Math.max(...glyphs.map((glyph: any) => glyph.x + glyph.charWidth)),
+                };
+              };
+
+              const placedBlocks = (tableGroup.coordinates || [])
+                .filter((block: any) => block?.str?.trim() && [block.x, block.y, block.width].every(Number.isFinite))
+                .map((block: any) => {
+                  const extent = getVisibleExtent(block);
+                  return {
+                    block,
+                    row: findRow(Number(block.y)),
+                    col: findColumn(extent.left + 0.01),
+                    left: extent.left,
+                    right: extent.right,
+                  };
+                })
+                .filter((item: any) => item.row >= 0 && item.col >= 0);
+
+              const getCellText = (row: number, col: number): string =>
+                placedBlocks
+                  .filter((item: any) => item.row === row && item.col === col)
+                  .sort((a: any, b: any) => b.block.y - a.block.y || a.left - b.left)
+                  .map((item: any) => String(item.block.str).trim())
+                  .join('\n');
+
+              const rootOf = (row: number, col: number): string => mergeAlias[`${row}-${col}`] || `${row}-${col}`;
+
+              const addMerge = (rowStart: number, rowEnd: number, colStart: number, colEnd: number): void => {
+                const rootKey = `${rowStart}-${colStart}`;
+                const arr: string[] = [];
+                for (let row = rowStart; row < rowEnd; row++) {
+                  for (let col = colStart; col < colEnd; col++) {
+                    arr.push(`${row}-${col}`);
+                  }
+                }
+                const widthArr: string[] = [];
+                for (let col = colStart; col < colEnd; col++) {
+                  widthArr.push(`${rowStart}-${col}`);
+                }
+                const heightArr: string[] = [];
+                for (let row = rowStart; row < rowEnd; row++) {
+                  heightArr.push(`${row}-${colStart}`);
+                }
+                merges[rootKey] = {
+                  row: rowStart,
+                  col: colStart,
+                  arr,
+                  widthArr,
+                  heightArr,
+                  width: colEnd - colStart,
+                  height: rowEnd - rowStart,
+                };
+                arr.forEach(cellKey => {
+                  if (cellKey !== rootKey) {
+                    mergeAlias[cellKey] = rootKey;
+                  }
+                });
+              };
+
+              const registerHeaderRow = (row: number): void => {
+                const top = horizons[row].y;
+                const bottom = horizons[row + 1].y;
+                const headerRows = tableGroup.headerRows || {};
+                const isRegistered = Object.keys(headerRows).some(key => {
+                  const [first, second] = key.split('-').map(Number);
+                  return Math.abs(Math.max(first, second) - top) <= lineMaxWidth;
+                });
+                if (!isRegistered) {
+                  tableGroup.headerRows = {
+                    ...headerRows,
+                    [`${top}-${bottom}`]: placedBlocks.filter((item: any) => item.row === row).map((item: any) => item.block),
+                  };
+                }
+              };
+
+              for (let labelRow = 1; labelRow <= Math.min(MAX_LABEL_ROW, rowsCount - 2); labelRow++) {
+                const groupRow = labelRow - 1;
+                const labels = Array.from({ length: colsCount }, (_, col) => getCellText(labelRow, col));
+                const run = findRepeatedLabelRun(labels);
+                if (!run) {
+                  continue;
+                }
+
+                const groupLabels = placedBlocks.filter((item: any) => item.row === groupRow);
+                const groupLabelCenters = groupLabels.map((item: any) => (item.left + item.right) / 2);
+                if (!isOneLabelPerRepetition(run, borders, groupLabelCenters)) {
+                  DEBUG_LOG &&
+                    console.error('[REPEATED HEADERS WITHOUT GROUP LABELS]', {
+                      labelRow,
+                      run,
+                      labelsInRowAbove: groupLabels.length,
+                    });
+                  continue;
+                }
+
+                // Nothing to do when the merges already put every repetition under its own label cell.
+                const repetitionRoots = Array.from({ length: run.repeats }, (_, index) =>
+                  new Set(
+                    Array.from({ length: run.period }, (_, offset) =>
+                      rootOf(groupRow, run.start + index * run.period + offset),
+                    ),
+                  ),
+                );
+                const isAlreadyGrouped =
+                  repetitionRoots.every(roots => roots.size === 1) &&
+                  new Set(repetitionRoots.map(roots => [...roots][0])).size === run.repeats;
+                if (isAlreadyGrouped) {
+                  return;
+                }
+
+                // Unknown structure: merges rooted above the label rows or reaching below them stay untouched.
+                const ownMergeKeys = Object.keys(merges).filter(key => merges[key].row === groupRow);
+                const reachesPastLabelRow = ownMergeKeys.some(key => merges[key].row + merges[key].height - 1 > labelRow);
+                const isCoveredFromAbove = Array.from({ length: colsCount }, (_, col) => col).some(col =>
+                  [groupRow, labelRow].some(row => {
+                    const root = mergeAlias[`${row}-${col}`];
+                    return !!root && (merges[root]?.row ?? Infinity) < groupRow;
+                  }),
+                );
+                if (reachesPastLabelRow || isCoveredFromAbove) {
+                  continue;
+                }
+
+                // Merges rooted in the group row were inferred without knowing the header structure.
+                ownMergeKeys.forEach(key => {
+                  merges[key].arr.forEach((cellKey: string) => {
+                    if (mergeAlias[cellKey] === key) {
+                      delete mergeAlias[cellKey];
+                    }
+                  });
+                  delete merges[key];
+                });
+
+                // Every group label spans the whole repetition it stands above.
+                for (let index = 0; index < run.repeats; index++) {
+                  const firstColumn = run.start + index * run.period;
+                  addMerge(groupRow, groupRow + 1, firstColumn, firstColumn + run.period);
+                }
+
+                // Columns outside the repetitions have no group label: their header cell spans both header rows.
+                const runEnd = run.start + run.repeats * run.period;
+                for (let col = 0; col < colsCount; col++) {
+                  const isOutsideRun = col < run.start || col >= runEnd;
+                  const labelCellKey = `${labelRow}-${col}`;
+                  if (isOutsideRun && !mergeAlias[labelCellKey] && !merges[labelCellKey]) {
+                    addMerge(groupRow, labelRow + 1, col, col + 1);
+                  }
+                }
+
+                [groupRow, labelRow].forEach(registerHeaderRow);
+
+                DEBUG_LOG && console.error('[GROUPED HEADER]', { groupRow, labelRow, run });
+                return;
+              }
             }
 
             function inferMergesFromFillRectangles(options: {
@@ -16079,6 +18828,15 @@ export function init({
               coordinates: tableGroup.coordinates || [],
             });
 
+            inferGroupedHeaderSpans({
+              tableGroup,
+              verticles,
+              horizons,
+              merges: matrixData.merges,
+              mergeAlias: matrixData.mergeAlias,
+              lineMaxWidth,
+            });
+
             Object.assign(tableGroup, {
               verticles,
               horizons,
@@ -16150,7 +18908,7 @@ export function init({
                     }
 
                     const raised = candidate.y - other.y;
-                    const hostRight = other.x + other.width;
+                    const hostRight = getBlockBottomLineRight(other);
 
                     return raised > 0.5
                       && raised <= other.height * 0.7
@@ -16193,33 +18951,42 @@ export function init({
                   const isHorizontal =
                     Math.abs(transform[1]) <= Math.abs(transform[0]) * 0.2 &&
                     Math.abs(transform[2]) <= Math.abs(transform[3]) * 0.2;
-                  const visibleGlyphXs = isHorizontal
-                    ? (item.chars || [])
-                      .filter(
-                        (glyph: any) =>
-                          glyph &&
-                          typeof glyph === 'object' &&
-                          typeof glyph.unicode === 'string' &&
-                          glyph.unicode.trim() &&
-                          Number.isFinite(glyph.x),
-                      )
-                      .map((glyph: any) => glyph.x)
+
+                  const visibleGlyphs = isHorizontal
+                    ? (item.chars || []).filter(
+                      (glyph: any) =>
+                        glyph &&
+                        typeof glyph === 'object' &&
+                        typeof glyph.unicode === 'string' &&
+                        glyph.unicode.trim() &&
+                        Number.isFinite(glyph.x)
+                    )
                     : [];
+                  const visibleGlyphXs = visibleGlyphs.map((glyph: any) => glyph.x);
                   const x = visibleGlyphXs.length ? Math.min(...visibleGlyphXs) : transform[4];
+                  const visibleRight = visibleGlyphs.length
+                    ? Math.max(...visibleGlyphs.map((glyph: any) => glyph.x + (glyph.charWidth || 0)))
+                    : x + (Number(item?.width) || 0);
                   // Looking for the column
                   // Column boundaries are averaged values of several actual lines and may be
                   // shifted by ~1pt from the actual line. Text that starts slightly to the left of the border
                   // (zero padding; for example, a caption in a 46.6-point box with a 47.5-point border)
                   // is assigned to the right-hand column. Set this to 0 to disable it.
                   const columnSnapTolerance = 1.5;
-
                   let col = -1;
+
                   for (let i = 0; i < verticles.length - 1; i++) {
                     if (x >= verticles[i].x && x < verticles[i + 1].x) {
+                      const nextBorder = verticles[i + 1].x;
                       const hasNextColumn = i + 1 < verticles.length - 1;
-                      const isJustBeforeNextBorder = verticles[i + 1].x - x <= columnSnapTolerance;
+                      const isJustBeforeNextBorder = nextBorder - x <= columnSnapTolerance;
 
-                      col = hasNextColumn && isJustBeforeNextBorder ? i + 1 : i;
+                      // The snap is meant for text that starts a hair before its own cell. A fragment
+                      // lying mostly on the left side of the border (an opening bracket under the rule)
+                      // stays in the left cell.
+                      const liesMostlyAfterBorder = !visibleGlyphs.length || (x + visibleRight) / 2 >= nextBorder;
+
+                      col = hasNextColumn && isJustBeforeNextBorder && liesMostlyAfterBorder ? i + 1 : i;
                       break;
                     }
                   }
@@ -16703,14 +19470,34 @@ export function init({
                       ...(pageGroup.rectanglesEdges || [])
                     ].filter(isBorderCarrier);
 
-                    pageEdgesFiltered = candidates.filter(item => {
-                      let res: any = checkRectangleRanges(
-                        item,
-                        tableBBox,
-                        { axis: ['x', 'y'], strict: false, strictIntersecting: true }
-                      );
-                      return res.isIntersecting;
+                    pageEdgesFiltered = candidates.filter((item) => {
+                      // With several axes the function returns one result per axis: the edge belongs to the table
+                      // when it intersects the table box along every one of them.
+                      const ranges: any[] = checkRectangleRanges(item, tableBBox, {
+                        axis: ['x', 'y'],
+                        strict: false,
+                        strictIntersecting: true,
+                      }) as any;
+
+                      return ranges.every((range) => range.isIntersecting);
                     });
+
+                    const bottomY = Math.min(...tableGroup.rows);
+                    const isNearBottom = (edge: any): boolean => Math.abs(edge.y - bottomY) <= 3;
+                    const describeEdge = (edge: any) => ({
+                      x: +edge.x.toFixed(3),
+                      y: +edge.y.toFixed(4),
+                      width: +edge.width.toFixed(3),
+                      height: +edge.height.toFixed(3),
+                    });
+
+                    DEBUG_LOG &&
+                      console.error('[BOTTOM BORDER POOL]', {
+                        bottom: bottomY,
+                        bbox: tableBBox,
+                        onPage: candidates.filter(isNearBottom).map(describeEdge),
+                        passedBBox: pageEdgesFiltered.filter(isNearBottom).map(describeEdge),
+                      });
                   }
 
                   let allEdges = uniqueArr([...groupEdges, ...pageEdgesFiltered], ['x', 'y', 'width', 'height']);

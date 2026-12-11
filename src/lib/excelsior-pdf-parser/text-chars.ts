@@ -1,7 +1,22 @@
 import { findMod, getSplitEdgeRange } from "@unsonet/js-utils";
 import { isLeaderGlyph } from "../constants";
 
-type BidiType = 'L' | 'R' | 'EN' | 'N';
+type BidiType = 'L' | 'R' | 'EN' | 'CS' | 'ES' | 'ET' | 'N';
+type ResolvedBidiType = 'L' | 'R' | 'EN' | 'N';
+type Direction = 'L' | 'R';
+
+const MIRRORED_CHARS: Record<string, string> = {
+    '(': ')',
+    ')': '(',
+    '[': ']',
+    ']': '[',
+    '{': '}',
+    '}': '{',
+    '<': '>',
+    '>': '<',
+    '«': '»',
+    '»': '«',
+};
 
 /**
  * Класс символа для упрощённого Unicode Bidi.
@@ -11,26 +26,62 @@ type BidiType = 'L' | 'R' | 'EN' | 'N';
  *  N  - пробелы и знаки препинания
  */
 function getBidiType(char: string): BidiType {
-  const code = char.codePointAt(0) as number;
+    const code = char.codePointAt(0) as number;
 
-  if (
-    (code >= 0x30 && code <= 0x39) ||
-    (code >= 0x0660 && code <= 0x0669) ||
-    (code >= 0x06f0 && code <= 0x06f9)
-  ) {
-    return 'EN';
-  }
-
-  if (
-    (code >= 0x0590 && code <= 0x08ff) ||
-    (code >= 0xfb1d && code <= 0xfdff) ||
-    (code >= 0xfe70 && code <= 0xfeff)
-  ) {
-    return 'R';
-  }
-
-  return /[\p{L}\p{M}]/u.test(char) ? 'L' : 'N';
+    if ((code >= 0x30 && code <= 0x39) || (code >= 0x0660 && code <= 0x0669) || (code >= 0x06f0 && code <= 0x06f9)) {
+        return 'EN';
+    }
+    if ((code >= 0x0590 && code <= 0x08ff) || (code >= 0xfb1d && code <= 0xfdff) || (code >= 0xfe70 && code <= 0xfeff)) {
+        return 'R';
+    }
+    if ('.,:/'.includes(char)) {
+        return 'CS';
+    }
+    if ('+-\u2212'.includes(char)) {
+        return 'ES';
+    }
+    if ('%$€£¥#°'.includes(char)) {
+        return 'ET';
+    }
+    return /[\p{L}\p{M}]/u.test(char) ? 'L' : 'N';
 }
+
+/** Punctuation that belongs to a number becomes part of it, all the rest turns into a plain neutral. */
+function resolveNumberPunctuation(types: BidiType[]): ResolvedBidiType[] {
+    const resolved = [...types];
+
+    types.forEach((type, index) => {
+        const previous = types[index - 1];
+        const next = types[index + 1];
+
+        // "31.12.14", "1,000", "2013-2017": a separator between two digits
+        if ((type === 'CS' || type === 'ES') && previous === 'EN' && next === 'EN') {
+            resolved[index] = 'EN';
+        }
+        // "-1.7": a sign in front of a number
+        if (type === 'ES' && next === 'EN' && (previous === undefined || previous === 'N')) {
+            resolved[index] = 'EN';
+        }
+    });
+
+    // "50%", "$10": a terminator next to a number
+    for (let index = 1; index < resolved.length; index++) {
+        if (resolved[index] === 'ET' && resolved[index - 1] === 'EN') {
+            resolved[index] = 'EN';
+        }
+    }
+    for (let index = resolved.length - 2; index >= 0; index--) {
+        if (resolved[index] === 'ET' && resolved[index + 1] === 'EN') {
+            resolved[index] = 'EN';
+        }
+    }
+
+    return resolved.map(type => (type === 'CS' || type === 'ES' || type === 'ET' ? 'N' : type));
+}
+
+const getStrongDirection = (type: ResolvedBidiType): Direction | null =>
+    type === 'L' ? 'L' : type === 'R' || type === 'EN' ? 'R' : null;
+
 
 /**
  * PDF хранит текст в визуальном порядке (слева направо на странице).
@@ -40,105 +91,85 @@ function getBidiType(char: string): BidiType {
  * Без RTL-символов строка возвращается без изменений.
  */
 export function bidiVisualToLogical(text: string): string {
-  if (!text) {
-    return text;
-  }
-
-  const chars = Array.from(text);
-  const types = chars.map(getBidiType);
-  const rtlCount = types.filter((type) => type === 'R').length;
-
-  if (!rtlCount) {
-    return text;
-  }
-
-  // как в pdf.js: меньше 30% RTL-символов - абзац левый, иначе правый
-  const baseLevel = rtlCount / chars.length < 0.3 ? 0 : 1;
-  const baseDirection: 'L' | 'R' = baseLevel === 0 ? 'L' : 'R';
-
-  // направление, в котором символ влияет на соседние нейтральные
-  // (цифры, как и в UBA, влияют как R)
-  const strongDirection = (type: BidiType): 'L' | 'R' | null =>
-    type === 'L' ? 'L' : type === 'R' || type === 'EN' ? 'R' : null;
-
-  const resolved: Array<'L' | 'R'> = [];
-  const levels: number[] = [];
-  let previousStrong: 'L' | 'R' = baseDirection;
-
-  for (let index = 0; index < chars.length; index++) {
-    const type = types[index];
-    const direction = strongDirection(type);
-
-    if (direction) {
-      previousStrong = type === 'EN' ? previousStrong : direction;
+    if (!text) {
+        return text;
     }
 
-    let level: number;
+    const chars = Array.from(text);
+    const rawTypes = chars.map(getBidiType);
+    const rtlCount = rawTypes.filter(type => type === 'R').length;
+    if (!rtlCount) {
+        return text;
+    }
 
-    if (type === 'R') {
-      level = 1;
-    } else if (type === 'L') {
-      level = baseLevel === 1 ? 2 : 0;
-    } else if (type === 'EN') {
-      // цифры после арабского - внутри RTL-пробега, порядок цифр сохраняется
-      level = baseLevel === 1 || previousStrong === 'R' ? 2 : 0;
-    } else {
-      // нейтральный: если слева и справа одно направление - берёт его,
-      // иначе направление абзаца
-      let next: 'L' | 'R' | null = null;
+    const types = resolveNumberPunctuation(rawTypes);
+    // как в pdf.js: меньше 30% RTL-символов - абзац левый, иначе правый
+    const baseLevel = rtlCount / chars.length < 0.3 ? 0 : 1;
+    const baseDirection: Direction = baseLevel === 0 ? 'L' : 'R';
 
-      for (let cursor = index + 1; cursor < chars.length; cursor++) {
-        const nextDirection = strongDirection(types[cursor]);
+    // strong direction that follows each character, found in one backward pass
+    const nextStrong: Array<Direction | null> = new Array(chars.length).fill(null);
+    let upcoming: Direction | null = null;
+    for (let index = chars.length - 1; index >= 0; index--) {
+        nextStrong[index] = upcoming;
+        upcoming = getStrongDirection(types[index]) ?? upcoming;
+    }
 
-        if (nextDirection) {
-          next = nextDirection;
-          break;
+    const levels: number[] = [];
+    let previousStrong: Direction = baseDirection;
+
+    for (let index = 0; index < chars.length; index++) {
+        const type = types[index];
+        const direction = getStrongDirection(type);
+        if (direction && type !== 'EN') {
+            previousStrong = direction;
         }
-      }
 
-      const side = previousStrong === next ? previousStrong : baseDirection;
-
-      level = side === 'R' ? 1 : baseLevel === 1 ? 2 : 0;
+        let level: number;
+        if (type === 'R') {
+            level = 1;
+        } else if (type === 'L') {
+            level = baseLevel === 1 ? 2 : 0;
+        } else if (type === 'EN') {
+            // цифры после арабского - внутри RTL-пробега, порядок цифр сохраняется
+            level = baseLevel === 1 || previousStrong === 'R' ? 2 : 0;
+        } else {
+            const side = previousStrong === nextStrong[index] ? previousStrong : baseDirection;
+            level = side === 'R' ? 1 : baseLevel === 1 ? 2 : 0;
+        }
+        levels.push(level);
     }
 
-    resolved.push(direction || baseDirection);
-    levels.push(level);
-  }
-
-  const items = chars.map((char, index) => ({ char, level: levels[index] }));
-  const maxLevel = Math.max(...levels);
-  const oddLevels = levels.filter((level) => level % 2 === 1);
-
-  if (!oddLevels.length) {
-    return text;
-  }
-
-  const minOddLevel = Math.min(...oddLevels);
-
-  // L2: от самого высокого уровня к самому низкому нечётному
-  // разворачиваем каждую подряд идущую группу символов с уровнем >= текущего
-  for (let level = maxLevel; level >= minOddLevel; level--) {
-    let start = -1;
-
-    for (let index = 0; index <= items.length; index++) {
-      const inside = index < items.length && items[index].level >= level;
-
-      if (inside && start === -1) {
-        start = index;
-      }
-
-      if (!inside && start !== -1) {
-        const reversed = items.slice(start, index).reverse();
-        items.splice(start, index - start, ...reversed);
-        start = -1;
-      }
+    const items = chars.map((char, index) => ({ char, level: levels[index] }));
+    const maxLevel = Math.max(...levels);
+    const oddLevels = levels.filter(level => level % 2 === 1);
+    if (!oddLevels.length) {
+        return text;
     }
-  }
+    const minOddLevel = Math.min(...oddLevels);
 
-  return items
-    .map((item) => item.char)
-    .join('')
-    .replace(/^[\s\u00a0]+|[\s\u00a0]+$/g, '');
+    // L2: от самого высокого уровня к самому низкому нечётному
+    // разворачиваем каждую подряд идущую группу символов с уровнем >= текущего
+    for (let level = maxLevel; level >= minOddLevel; level--) {
+        let start = -1;
+        for (let index = 0; index <= items.length; index++) {
+            const inside = index < items.length && items[index].level >= level;
+            if (inside && start === -1) {
+                start = index;
+            }
+            if (!inside && start !== -1) {
+                const reversed = items.slice(start, index).reverse();
+                items.splice(start, index - start, ...reversed);
+                start = -1;
+            }
+        }
+    }
+
+    // a glyph in a right-to-left run is drawn mirrored, so its logical character is the paired one
+    return items
+        .map(item => (item.level % 2 === 1 ? (MIRRORED_CHARS[item.char] ?? item.char) : item.char))
+        .join('')
+        .replace(/^[\s\u00a0]+|[\s\u00a0]+$/g, '');
 }
 
 export function updateChars(options) {
