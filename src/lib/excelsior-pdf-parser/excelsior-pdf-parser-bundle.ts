@@ -4620,9 +4620,14 @@ export function init({
               item.hasEOL = false;
             };
 
+            // Words of one line are separated by a word space (a quarter of the text height, a little more in
+            // justified text). A gap of several text heights is a column gap: the fragments belong to different cells.
+            const MAX_WORD_GAP_RATIO = 1;
+
             let joined = 0;
             let skippedByCellBoundary = 0;
             let skippedByGeometry = 0;
+            let skippedByGap = 0;
 
             for (let index = 0; index < items.length - 1; index++) {
               const source = items[index];
@@ -4676,9 +4681,21 @@ export function init({
 
               // The spacers are removed later, so the word space has to be explicit.
               const gap = next.transform[4] - getItemRight(previous);
+
+              if (gap > textHeight * MAX_WORD_GAP_RATIO) {
+                skippedByGap++;
+                continue;
+              }
+
+              // if (carriesLineBreak(previous)) {
+              //   dropLineBreak(previous);
+              // }
+              // spacers.forEach(dropLineBreak);
+
               // The break stood between two separate words, so it is replaced by exactly one
               // word space. The measured gap is not used: the right edge of a fragment includes
               // its trailing spacing, which makes a touching pair look overlapped.
+              // The spacers are removed later, so the word space has to be explicit.
               const endsWithSpace = /\s$/.test(String(previous.str || ''));
               const startsWithSpace = /^\s/.test(String(next.str || ''));
 
@@ -5756,7 +5773,6 @@ export function init({
                 if (!isVisibleGlyph(glyph)) {
                   return;
                 }
-
                 const isSameLine =
                   !!previous &&
                   Number.isFinite(previous.y) &&
@@ -5764,27 +5780,21 @@ export function init({
                   Math.abs(previous.y - glyph.y) <= baselineTolerance;
 
                 if (isSameLine) {
-                  // The border between two cells is defined by where glyphs START: text that
-                  // overflows its cell (clipped by the cell border) overlaps the rule with
-                  // the end of its last glyph, so the advance width must not be used here.
-                  const previousOrigin = previous.x;
-                  const glyphOrigin = glyph.x;
-
+                  const gapLeft = previous.x + previous.charWidth;
+                  const gapRight = glyph.x;
                   const isCrossedByRule = rules.some((rule: any) => {
                     const center = rule.x + rule.width / 2;
                     return (
-                      center > previousOrigin &&
-                      center < glyphOrigin &&
+                      center > gapLeft &&
+                      center < gapRight &&
                       glyph.y >= rule.y - lineMaxWidth &&
                       glyph.y <= rule.y + rule.height + lineMaxWidth
                     );
                   });
-
                   if (isCrossedByRule) {
                     cuts.push(index);
                   }
                 }
-
                 previous = glyph;
               });
 
@@ -19456,6 +19466,10 @@ export function init({
                     ...(tableGroup?.rectanglesEdges || [])
                   ].filter(isBorderCarrier);
 
+                   // Adaptive tolerance: the thinner the real boundaries, the more accurate the matching
+                  let borderSize = tableGroup?.borderSize || 0.57;
+                  let tolerance = Math.max(lineMaxWidth * 2, borderSize * 4, 2);
+
                   // Bounding box of the current table — protection from neighboring tables/graphs
                   let tableBBox = {
                     x: [Math.min(...tableGroup.cols), Math.max(...tableGroup.cols)],
@@ -19477,6 +19491,7 @@ export function init({
                         axis: ['x', 'y'],
                         strict: false,
                         strictIntersecting: true,
+                        tolerance
                       }) as any;
 
                       return ranges.every((range) => range.isIntersecting);
@@ -19513,10 +19528,6 @@ export function init({
                       .map(item => item.strokeColor || item.fillColor)
                       .filter(Boolean)
                   ) : null;
-
-                  // Adaptive tolerance: the thinner the real boundaries, the more accurate the matching
-                  let borderSize = tableGroup?.borderSize || 0.57;
-                  let tolerance = Math.max(lineMaxWidth * 2, borderSize * 4, 2);
 
                   const THIN_EDGE_THICKNESS = 0.3; // тот же порог, что и в collectBorderColors
                   const thinEdgeTolerance = Math.max(borderSize * 3, 1.5);
