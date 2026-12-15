@@ -292,6 +292,37 @@ export function calculateAliasValue(paddingBorders, assuredGridItems) {
     }
 }
 
+  /**
+   * An empty band wider than the allowed padding between two assured borders at the very edge of the grid
+   * (e.g. the last row of a table and the bottom rule of the frame around it) is not a double line.
+   * Averaging the two borders would destroy the border of the last row, so the border that touches
+   * the content is kept and the outer one is aliased to it.
+   * Returns null when the rule does not apply and the usual alias value has to be used.
+   */
+  export function getEdgeBandAlias(paddingBorders: number[], assuredGridItems: number[], maxDistance: number): number | null {
+    const assuredBorders = paddingBorders.filter(border => assuredGridItems.includes(border));
+
+    if (assuredBorders.length < 2) {
+      return null;
+    }
+
+    const lowest = Math.min(...assuredBorders);
+    const highest = Math.max(...assuredBorders);
+
+    if (highest - lowest <= maxDistance) {
+      return null;
+    }
+
+    const touchesLowEdge = lowest === Math.min(...assuredGridItems);
+    const touchesHighEdge = highest === Math.max(...assuredGridItems);
+
+    if (touchesLowEdge === touchesHighEdge) {
+      return null;
+    }
+
+    return touchesLowEdge ? highest : lowest;
+  }
+
 //Function for updating alias
 export function updateAlias(paddingBorders, alias, aliasValue) {
     paddingBorders.forEach(item => {

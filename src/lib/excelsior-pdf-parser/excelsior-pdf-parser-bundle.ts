@@ -43,6 +43,12 @@ import { RuleFrame, FrameItems, PanelTable } from './table-group-postprocess';
 import { hasInlineWhitespaceBetween, startsWithRealWhitespace, TextBox } from './text-geometry';
 import { findRepeatedLabelRun, isOneLabelPerRepetition } from './repeated-headers';
 import { buildTextLines, getLineSeparators, getParagraphSeparators, TextLine } from './text-lines';
+import { findContinuationRegions, ContinuationHint, ContinuationRegion } from './continuation-regions';
+import { createPageLinker, ParsedPage } from './page-linker';
+import { normalizeCellText } from './table-continuation';
+import { buildTableJson, HtmlCell, HtmlRow, renderTableHtml } from './table-output';
+import { findSideBySideParts } from './side-by-side-tables';
+import { findHeaderBand } from './header-band';
 
 
 // const __filename = fileURLToPath(import.meta.url);
@@ -104,8 +110,15 @@ export function init({
     return arr;
   }
 
-  function extractor(extractorOptions: { doc, onProgress?, pages?: number[] | { from?: number; to?: number }, debugOptions?: DebugOptions }) {
-    const { doc, onProgress, pages, debugOptions } = extractorOptions || {};
+  function extractor(extractorOptions: {
+    doc;
+    onProgress?;
+    pages?: number[] | { from?: number; to?: number };
+    debugOptions?: DebugOptions;
+    linkPages?: boolean;
+  }) {
+    const { doc, onProgress, pages, debugOptions, linkPages } = extractorOptions || {};
+
     const debugEnabled = typeof debugOptions?.onReport === 'function';
     var numPages = doc.numPages;
     var result: { pageTables: Array<any>, numPages: number, currentPage: number } = { pageTables: [], numPages: numPages, currentPage: 0, };
@@ -138,7 +151,17 @@ export function init({
 
     var pagesToProcess = resolvePagesToProcess(numPages, pages);
     const ADVANCE_TEXT_POSITION_AFTER_SHOW = true;
-    var loadPage = function (pageNum) {
+
+    const searchContinuationRegions = (hints: ContinuationHint[], rectangles: any[], edges: any[]) =>
+      findContinuationRegions({
+        hints,
+        rectangles,
+        edges,
+        lineMaxWidth,
+        isRule: edge => isVisibleVector(edge) && !edge['_isFakeLine'],
+      });
+
+    var loadPage = function (pageNum, continuationHints: ContinuationHint[] = []): Promise<ParsedPage> {
       return doc.getPage(pageNum).then(async function (page) {
         const _defaultTransformMatrix = [1, 0, 0, 1, 0, 0];
         const _fontIdentityMatrix = [0.001, 0, 0, 0.001, 0, 0];
@@ -4079,6 +4102,63 @@ export function init({
             });
           }
 
+          /** Topmost filled rectangle painted under the text item (the band the text sits in). */
+          function findFillBand(item: any): any | null {
+            const box = getTextBox(item);
+            const tolerance = 0.5;
+
+            for (let index = rectangles.length - 1; index >= 0; index--) {
+              const rect = rectangles[index];
+
+              if (!rect?.fillColor) {
+                continue;
+              }
+
+              const holdsText =
+                box.left >= rect.x - tolerance &&
+                box.left <= rect.x + rect.width &&
+                box.bottom >= rect.y - tolerance &&
+                box.top <= rect.y + rect.height + tolerance;
+
+              if (holdsText) {
+                return rect;
+              }
+            }
+
+            return null;
+          }
+
+          /**
+           * Two text lines lie in different filled bands of the same width that are stacked on top of each other:
+           * these are rows of a striped table, so the lines belong to different cells even without any ruling line.
+           */
+          function hasRowBandBoundaryBetween(firstItem: any, secondItem: any): boolean {
+            if (!isPlainHorizontalText(firstItem) || !isPlainHorizontalText(secondItem)) {
+              return false;
+            }
+
+            const firstBox = getTextBox(firstItem);
+            const secondBox = getTextBox(secondItem);
+
+            if (Math.abs(firstBox.bottom - secondBox.bottom) <= Math.max(firstBox.h, secondBox.h) * 0.5) {
+              return false;
+            }
+
+            const firstBand = findFillBand(firstItem);
+            const secondBand = findFillBand(secondItem);
+
+            if (!firstBand || !secondBand || isSameFillColor(firstBand, secondBand)) {
+              return false;
+            }
+
+            const tolerance = 1;
+            const hasSameSpan =
+              Math.abs(firstBand.x - secondBand.x) <= tolerance && Math.abs(firstBand.width - secondBand.width) <= tolerance;
+            const [upper, lower] = firstBand.y >= secondBand.y ? [firstBand, secondBand] : [secondBand, firstBand];
+
+            return hasSameSpan && lower.y + lower.height <= upper.y + tolerance;
+          }
+
           function hasHorizontalSeparatorBetween(firstItem, secondItem) {
             const first = getTextAnchor(firstItem);
             const second = getTextAnchor(secondItem);
@@ -4865,7 +4945,8 @@ export function init({
             const hasSeparator =
               hasVerticalSeparatorBetween(visibleItem, currentItem) ||
               hasHorizontalSeparatorBetween(visibleItem, currentItem) ||
-              hasFillBoundaryBetween(visibleItem, currentItem);
+              hasFillBoundaryBetween(visibleItem, currentItem) ||
+              hasRowBandBoundaryBetween(visibleItem, currentItem);
 
 
             if (hasSeparator) {
@@ -5339,6 +5420,9 @@ export function init({
             const ROW_TOLERANCE = 1.5;
             const MAX_CANDIDATES = 3000;
             const ROW_PAD_PITCHES = 0.5;
+            // An item that holds several cells starts on the column grid itself. A phrase that merely has one word
+            // on a column start (a title above the table) is not a row of cells and is not cut.
+            const MIN_ALIGNED_CELLS = 2;
             pageColumnBorders = [];
 
             if (!items?.length || items.length > MAX_ITEMS) {
@@ -5537,12 +5621,17 @@ export function init({
 
             // A column start is set by the rows that share it, so it holds only next to those rows:
             // a title that happens to begin at the same x far above them is not a cell of that column.
-            const isColumnStart = (x: number, y?: number): boolean =>
-              starts.some(
-                (start) =>
-                  Math.abs(start.x - x) <= START_TOLERANCE &&
-                  (!Number.isFinite(y) || (y! >= start.yFrom - start.yPad && y! <= start.yTo + start.yPad))
-              );
+            const findColumnStart = (x: number) => {
+              return starts.find((start) => Math.abs(start.x - x) <= START_TOLERANCE)
+            };
+            const isColumnStart = (x: number) => !!findColumnStart(x);
+            //  const isColumnStart = (x: number, y?: number): boolean =>
+            //   starts.some(
+            //     (start) =>
+            //       Math.abs(start.x - x) <= START_TOLERANCE &&
+            //       (!Number.isFinite(y) || (y! >= start.yFrom - start.yPad && y! <= start.yTo + start.yPad))
+            //   );
+
 
             const result: any[] = [];
             for (let itemIndex = 0; itemIndex < items.length; itemIndex++) {
@@ -5553,10 +5642,9 @@ export function init({
                 continue;
               }
 
-
               const cutMap = new Map<number, number>();// sourceIndex -> geometric X
               for (const boundary of info.innerStarts) {
-                if (isColumnStart(boundary.x, boundary.y)) {
+                if (isColumnStart(boundary.x)) {
                   cutMap.set(boundary.sourceIndex, boundary.x);
                 }
               }
@@ -5566,28 +5654,84 @@ export function init({
               // the next column. The cut is made only when the column start is already confirmed by
               // other rows (isColumnStart) and the glyph before the space is a visible one.
               const isVisibleRef = (ref: any) => !!ref.glyph.unicode.trim();
-              for (let glyphIndex = 2; glyphIndex < info.glyphs.length; glyphIndex++) {
-                const current = info.glyphs[glyphIndex];
-                const space = info.glyphs[glyphIndex - 1];
-                const before = info.glyphs[glyphIndex - 2];
 
-                if (!isVisibleRef(current) || isVisibleRef(space) || !isVisibleRef(before)) {
-                  continue;
-                }
-                if (space.glyph.isLineBreak || space.glyph.unicode === '\n') {
-                  continue;
-                }
-                if (!isColumnStart(current.glyph.x, current.glyph.y)) {
-                  continue;
-                }
+              const lineOfGlyph = new Map<number, any>();
+              info.lines.forEach((line: any) => line.refs.forEach((ref: any) => lineOfGlyph.set(ref.glyphIndex, line)));
+
+              // The word boundary the second loop cuts at: a visible glyph after spaces, standing on a column start.
+              const isColumnStartAfterSpace = (current: any, space: any, before: any): boolean => {
+                if (!current || !space || !before) return false;
+                if (!isVisibleRef(current) || isVisibleRef(space) || !isVisibleRef(before)) return false;
+                if (space.glyph.isLineBreak || space.glyph.unicode === '\n') return false;
+                if (!isColumnStart(current.glyph.x)) return false;
                 if (
                   Number.isFinite(current.glyph.y) &&
                   Number.isFinite(before.glyph.y) &&
                   Math.abs(current.glyph.y - before.glyph.y) > BASELINE_TOLERANCE
                 ) {
+                  return false;
+                }
+                if (isLeaderGlyph(current.glyph) && isLeaderGlyph(before.glyph)) return false;
+                return true;
+              };
+
+              // Everything on the line that sits on a column start: gap boundaries and word boundaries alike.
+              const getAlignedCuts = (line: any): Map<number, number> => {
+                const cuts = new Map<number, number>();
+
+                line.innerStarts.forEach((boundary: any) => {
+                  if (isColumnStart(boundary.x)) cuts.set(boundary.sourceIndex, boundary.x);
+                });
+
+                for (let refIndex = 2; refIndex < line.refs.length; refIndex++) {
+                  const current = line.refs[refIndex];
+
+                  if (isColumnStartAfterSpace(current, line.refs[refIndex - 1], line.refs[refIndex - 2])) {
+                    cuts.set(current.sourceIndex, current.glyph.x);
+                  }
+                }
+
+                return cuts;
+              };
+
+              // A line is a row of the grid when it starts on a column start, holds several aligned cells, or lies inside
+              // the vertical extent of the column it is aligned with (a row in the middle of the table).
+              const gridRowCache = new Map<any, boolean>();
+              const isGridRow = (line: any): boolean => {
+                let result = gridRowCache.get(line);
+
+                if (result === undefined) {
+                  const cuts = getAlignedCuts(line);
+
+                  result =
+                    isColumnStart(line.left) ||
+                    cuts.size >= MIN_ALIGNED_CELLS ||
+                    [...cuts.values()].some((x) => {
+                      const start = findColumnStart(x);
+
+                      return (
+                        !!start &&
+                        line.baseline >= start.yFrom - ROW_TOLERANCE &&
+                        line.baseline <= start.yTo + ROW_TOLERANCE
+                      );
+                    });
+
+                  gridRowCache.set(line, result);
+                }
+
+                return result;
+              };
+
+              for (let glyphIndex = 2; glyphIndex < info.glyphs.length; glyphIndex++) {
+                const current = info.glyphs[glyphIndex];
+
+                if (!isColumnStartAfterSpace(current, info.glyphs[glyphIndex - 1], info.glyphs[glyphIndex - 2])) {
                   continue;
                 }
-                if (isLeaderGlyph(current.glyph) && isLeaderGlyph(before.glyph)) {
+
+                const line = lineOfGlyph.get(current.glyphIndex);
+
+                if (line && !isGridRow(line)) {
                   continue;
                 }
 
@@ -5602,7 +5746,7 @@ export function init({
                 const previousLine = info.lines[lineIndex - 1];
                 if (
                   line.startGlyphIndex > 0 &&
-                  isColumnStart(line.left, line.baseline) &&
+                  isColumnStart(line.left) &&
                   Math.abs(line.left - previousLine.left) > START_TOLERANCE
                 ) {
                   const ref = info.glyphs[line.startGlyphIndex];
@@ -5691,7 +5835,7 @@ export function init({
               if (
                 sameLine &&
                 previousExtent.right <= currentExtent.left + START_TOLERANCE &&
-                isColumnStart(currentExtent.left, current.transform[5])
+                isColumnStart(currentExtent.left)
               ) {
                 previous.hasEOT = true;
               }
@@ -7689,6 +7833,129 @@ export function init({
               lineMaxWidth,
               separatorRows: group.synthesizedRows || [],
             });
+
+            return group;
+          }
+
+          /**
+           * A header drawn as one filled band over several grid rows (merged cells, two header levels) with full-width
+           * title rows above it: the titles are not part of the table, the rows of the band are its header.
+           */
+                    /**
+           * A header drawn as one filled band over several grid rows (merged cells, two header levels) with full-width
+           * title rows above it: the titles are not part of the table, the rows of the band are its header.
+           */
+          function trimBandedHeaderTitles(group: any, pageGroup, lineMaxWidth: number): any {
+            const TOLERANCE = 1.5;
+
+            if (!group?.rows?.length || !group?.cols?.length || group.rows.length < 5) {
+              return group;
+            }
+
+            const rowsDescending: number[] = [...group.rows].sort((a, b) => b - a);
+            const left = Math.min(...group.cols);
+            const right = Math.max(...group.cols);
+            const gridTop = rowsDescending[0];
+            const gridBottom = rowsDescending[rowsDescending.length - 1];
+            // the band may be missing from the group's own rectangles: it can stick out of the columns by a fraction of a point
+            const rectangles = uniqueArr(
+              [...(group.rectangles || []), ...(pageGroup?.rectangles || [])].filter(
+                (rect: any) =>
+                  rect?.fillColor &&
+                  rect.x < right + TOLERANCE &&
+                  rect.x + rect.width > left - TOLERANCE &&
+                  rect.y >= gridBottom - TOLERANCE &&
+                  rect.y + rect.height <= gridTop + TOLERANCE
+              ),
+              ['x', 'y', 'width', 'height']
+            );
+            const band = findHeaderBand({ rowsDescending, rectangles, left, right, tolerance: TOLERANCE });
+
+            if (!band) {
+              const wideFills = rectangles.filter((rect: any) => rect.width >= (right - left) * 0.9);
+
+              DEBUG_LOG &&
+                wideFills.length &&
+                console.error('[HEADER BAND] not found', {
+                  rows: rowsDescending.map(y => +y.toFixed(2)),
+                  wideFills: wideFills.map((rect: any) => [+rect.y.toFixed(2), +(rect.y + rect.height).toFixed(2), rect.fillColor]),
+                });
+
+              return group;
+            }
+
+            const textBlocks = (group.coordinates || []).filter((block: any) => block?.str?.trim() && Number.isFinite(block.y));
+            // a title row is one phrase: its text fragments (RTL text comes in pieces) follow each other without gaps
+            const isTitleRow = (rowIndex: number): boolean => {
+              const blocks = textBlocks
+                .filter((block: any) => block.y >= rowsDescending[rowIndex + 1] - 0.01 && block.y < rowsDescending[rowIndex])
+                .sort((a: any, b: any) => a.x - b.x);
+              const maxGap = Math.max(1.5 * Math.max(0, ...blocks.map((block: any) => block.height || 0)), 6);
+              let reach = -Infinity;
+
+              return blocks.every((block: any, index: number) => {
+                const isConnected = index === 0 || block.x - reach <= maxGap;
+
+                reach = Math.max(reach, block.x + (block.width || 0));
+
+                return isConnected;
+              });
+            };
+            const hasOnlyTitlesAbove = Array.from({ length: band.firstRow }, (_, index) => index).every(isTitleRow);
+
+            if (!hasOnlyTitlesAbove) {
+              DEBUG_LOG && console.error('[HEADER BAND] rows above the band are not titles', { firstRow: band.firstRow });
+
+              return group;
+            }
+
+            if (band.firstRow > 0) {
+              const newTop = rowsDescending[band.firstRow];
+              const isBelowNewTop = (item: any): boolean => item.y + (item.height || 0) / 2 <= newTop + TOLERANCE;
+
+              DEBUG_LOG &&
+                console.error('[HEADER BAND TRIMMED]', {
+                  titleRows: band.firstRow,
+                  headerRows: band.lastRow - band.firstRow + 1,
+                  newTop: +newTop.toFixed(3),
+                });
+
+              group.rows = group.rows.filter((y: number) => y <= newTop + 1e-6);
+              group.coordinates = (group.coordinates || []).filter((block: any) => block.y < newTop);
+              group.edges = (group.edges || []).filter(isBelowNewTop);
+              group.rectangles = (group.rectangles || []).filter(isBelowNewTop);
+              group.rectanglesEdges = (group.rectanglesEdges || []).filter(isBelowNewTop);
+              ['edgesRows', 'rectanglesRows', 'synthesizedRows'].forEach(key => {
+                if (Array.isArray(group[key])) {
+                  group[key] = group[key].filter((y: number) => y <= newTop + 0.5);
+                }
+              });
+              group.y = [Math.min(...group.rows), Math.max(...group.rows)];
+            }
+
+            const headerRows = determineHeaderRows({
+              coordinates: group.coordinates || [],
+              edges: group.edges || [],
+              rectangles: group.rectangles || [],
+              rows: [...group.rows],
+              cols: group.cols || [],
+              lineMaxWidth,
+              separatorRows: group.synthesizedRows || [],
+            });
+
+            // the usual detection stays; the rows of the band are added to what it found
+            for (let index = band.firstRow; index <= band.lastRow; index++) {
+              const key = `${rowsDescending[index]}-${rowsDescending[index + 1]}`;
+
+              if (!headerRows[key]) {
+                headerRows[key] = filterBlocks(group.coordinates || [], {
+                  y: [rowsDescending[index], rowsDescending[index + 1]],
+                  strictIntersecting: true,
+                });
+              }
+            }
+
+            group.headerRows = headerRows;
 
             return group;
           }
@@ -10930,6 +11197,7 @@ export function init({
             tableGroups = tableGroups.map(group => trimTitleBand(group, lineMaxWidth));
 
             tableGroups = tableGroups.map(group => trimFullWidthTitleRow(group, lineMaxWidth));
+            tableGroups = tableGroups.map(group => trimBandedHeaderTitles(group, pageGroups[0], lineMaxWidth));
             tableGroups = tableGroups.map(group => removeFillSeamRows(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => removeFillPadColumns(group, lineMaxWidth));
             tableGroups = tableGroups.map(group => absorbThinEmptyBands(group, lineMaxWidth));
@@ -10939,7 +11207,7 @@ export function init({
             tableGroups = tableGroups.map((group) =>
               splitBandsIntoTextRows(inferColumnsFromBodyText(group, pageGroups[0], lineMaxWidth), pageGroups[0])
             );
-
+            tableGroups = tableGroups.flatMap(group => splitSideBySideTables(group));
             tableGroups = [...tableGroups, ...panelTableGroups];
 
             // The order of the tables in the result should correspond to the reading order (from top to bottom on the page), not the order in which they were randomly arranged by clustering.
@@ -10983,6 +11251,8 @@ export function init({
                 (a, b) => getTop(b) - getTop(a)
               );
             }
+
+            tableGroups = [...tableGroups, ...recoverContinuationCandidates(coordinates)];
 
             tableGroups.forEach(group => {
               group.assuredCols = group.cols;
@@ -12836,47 +13106,87 @@ export function init({
               return group;
             }
 
+            /**
+ * Rules that enclose the filled body of a table with a visible gap on every side are the border of a parent
+ * container (a card, a group box), not of the table: the border of the table lies on the edge of its content.
+ */
+            function dropContainerRules(edges: any[], rectangles: any[]): any[] {
+              const fills = rectangles.filter(
+                (rect: any) => rect?.fillColor && [rect.x, rect.y, rect.width, rect.height].every(Number.isFinite)
+              );
+              const rules = edges.filter(
+                (edge: any) =>
+                  isVisibleVector(edge) &&
+                  !edge['_isFakeLine'] &&
+                  ((edge.height < lineMaxWidth && edge.width > lineMaxWidth) || (edge.width < lineMaxWidth && edge.height > lineMaxWidth))
+              );
+
+              if (!fills.length || !rules.length) {
+                return edges;
+              }
+
+              const box = {
+                left: Math.min(...fills.map((rect: any) => rect.x)),
+                right: Math.max(...fills.map((rect: any) => rect.x + rect.width)),
+                bottom: Math.min(...fills.map((rect: any) => rect.y)),
+                top: Math.max(...fills.map((rect: any) => rect.y + rect.height)),
+              };
+              const getGap = (edge: any): number => {
+                if (edge.height < lineMaxWidth) {
+                  const y = edge.y + edge.height / 2;
+
+                  return Math.max(y - box.top, box.bottom - y);
+                }
+
+                const x = edge.x + edge.width / 2;
+
+                return Math.max(x - box.right, box.left - x);
+              };
+
+              // a negative gap means the rule runs through the content: then it is the border of the table itself
+              return rules.every((edge: any) => getGap(edge) > PANEL_AXIS_TOLERANCE) ? edges.filter((edge: any) => !rules.includes(edge)) : edges;
+            }
+
             function createPanelTableGroups(tables: PanelTable[], items: FrameItems): any[] {
-              const isHorizontalRule = (edge: any): boolean =>
-                edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+              const isHorizontalRule = (edge: any): boolean => edge.height < lineMaxWidth && edge.width > lineMaxWidth;
               const centerX = (item: any): number => item.x + (item.width || 0) / 2;
 
               return tables.flatMap(({ left, right }) => {
-                const edges = items.edges.flatMap((edge: any) => {
+                const frameEdges = items.edges.flatMap((edge: any) => {
                   if (!isHorizontalRule(edge)) {
                     const x = centerX(edge);
+
                     return x >= left - PANEL_AXIS_TOLERANCE && x <= right + PANEL_AXIS_TOLERANCE ? [edge] : [];
                   }
                   // A rule shared by several panels is clipped to the panel it is drawn for.
                   const from = Math.max(edge.x, left);
                   const to = Math.min(edge.x + edge.width, right);
+
                   if (!(to > from)) {
                     return [];
                   }
+
                   return from === edge.x && to === edge.x + edge.width ? [edge] : [{ ...edge, x: from, width: to - from }];
                 });
                 const rectangles = items.rectangles.filter((rect: any) => centerX(rect) >= left && centerX(rect) < right);
+                const edges = dropContainerRules(frameEdges, rectangles);
+                const hasContainerFrame = edges.length !== frameEdges.length;
                 const coordinates = splitStackedBlocks(
-                  items.coordinates.filter((block: any) => centerX(block) >= left && centerX(block) < right),
+                  items.coordinates.filter((block: any) => centerX(block) >= left && centerX(block) < right)
                 );
-
                 // The outer borders of the table are the ends of its (clipped) frame rules.
-                const rules = edges.filter((edge: any) => isHorizontalRule(edge) && isVisibleVector(edge) && !edge['_isFakeLine']);
+                const rules = edges.filter(
+                  (edge: any) => isHorizontalRule(edge) && isVisibleVector(edge) && !edge['_isFakeLine']
+                );
                 const assuredCols = inferTextColumnBorders(
                   coordinates,
                   rules.length ? Math.min(...rules.map((edge: any) => edge.x)) : NaN,
-                  rules.length ? Math.max(...rules.map((edge: any) => edge.x + edge.width)) : NaN,
+                  rules.length ? Math.max(...rules.map((edge: any) => edge.x + edge.width)) : NaN
                 );
 
-                return createGroup({
-                  edges,
-                  rectangles,
-                  coordinates,
-                  tolerance: Infinity,
-                  assuredCols: assuredCols || undefined,
-                })
+                return createGroup({ edges, rectangles, coordinates, tolerance: Infinity, assuredCols: assuredCols || undefined })
                   .map(ensureTopLineHeaderRows)
-                  .map(group => Object.assign(group, { isPanelTable: true }));
+                  .map(group => Object.assign(group, { isPanelTable: true, hasContainerFrame }));
               });
             }
 
@@ -13737,6 +14047,194 @@ export function init({
                 .filter(run => run.length === RULES_IN_FRAME)
                 .map(frame => recoverFrame(frame))
                 .filter(Boolean);
+            }
+
+            /**
+   * Fragments that continue a table of the previous page, rebuilt from the grid of that table.
+   * They are only candidates: the page linker keeps one only after it matched the previous table
+   * (columns / row heights, header, column formats, styles, free space under the table).
+   */
+            function recoverContinuationCandidates(coordinates: any[]): any[] {
+              if (!continuationHints.length) {
+                return [];
+              }
+
+              return searchContinuationRegions(continuationHints, rectangles, edges)
+                .map(region => createContinuationGroup(region, coordinates))
+                .filter(Boolean);
+            }
+
+            function createContinuationGroup(region: ContinuationRegion, coordinates: any[]): any | null {
+              const hint = continuationHints[region.hintIndex];
+              const left = region.cols[0];
+              const right = region.cols[region.cols.length - 1];
+              const bottom = region.rows[0];
+              const top = region.rows[region.rows.length - 1];
+              const isInside = (item: any): boolean => {
+                const centerX = item.x + (item.width || 0) / 2;
+                const centerY = item.y + (item.height || 0) / 2;
+
+                return (
+                  centerX >= left - lineMaxWidth &&
+                  centerX <= right + lineMaxWidth &&
+                  centerY >= bottom - lineMaxWidth &&
+                  centerY <= top + lineMaxWidth
+                );
+              };
+              const blocks = coordinates.filter(block => (block?.str?.trim() || block?.images?.length) && isInside(block));
+              const group = createGroup({
+                edges: edges.filter(isInside),
+                rectangles: rectangles.filter(isInside),
+                coordinates: blocks,
+                tolerance: Infinity,
+                assuredRows: region.rows,
+                assuredCols: region.cols,
+              })[0];
+
+              if (!group) {
+                return null;
+              }
+
+              const headerRows = getContinuationHeaderRows(region, hint, blocks);
+
+              DEBUG_LOG &&
+                console.error('[CONTINUATION CANDIDATE]', {
+                  axis: region.axis,
+                  rows: region.rows.length - 1,
+                  columns: region.cols.length - 1,
+                  headerRows: Object.keys(headerRows),
+                });
+
+              return Object.assign(group, {
+                rows: region.rows,
+                cols: region.cols,
+                x: [left, right],
+                y: [bottom, top],
+                synthesizedRows: region.rows,
+                headerRows,
+                isContinuationCandidate: true,
+                continuationOf: region.hintIndex,
+              });
+            }
+
+            /** The header is repeated when the first rows of the fragment say the same as the header of the table. */
+            function getContinuationHeaderRows(region: ContinuationRegion, hint: ContinuationHint, blocks: any[]): Record<string, any[]> {
+              const rowsDescending = [...region.rows].sort((a, b) => b - a);
+              const getRowBlocks = (index: number): any[] =>
+                blocks.filter(block => {
+                  const centerY = block.y + (block.height || 0) / 2;
+
+                  return centerY <= rowsDescending[index] && centerY > rowsDescending[index + 1];
+                });
+              const headerRowCount = Math.min(hint.headerRowCount, rowsDescending.length - 1);
+              const isRepeated =
+                region.axis === 'columns' ||
+                (headerRowCount > 0 &&
+                  hint.headerTexts.slice(0, headerRowCount).every((texts, index) => {
+                    const cells = getRowCellTexts(getRowBlocks(index), region.cols).map(normalizeCellText);
+
+                    return cells.length === texts.length && cells.every((cell, column) => cell === texts[column]);
+                  }));
+
+              if (!isRepeated) {
+                return {};
+              }
+
+              return Object.fromEntries(
+                Array.from({ length: headerRowCount }, (_, index) => [
+                  `${rowsDescending[index]}-${rowsDescending[index + 1]}`,
+                  getRowBlocks(index),
+                ])
+              );
+            }
+
+            /** Header repeated as a whole with an empty column between the repetitions: several tables side by side. */
+            function splitSideBySideTables(group: any): any[] {
+              const headerKeys = Object.keys(group.headerRows || {});
+
+              if (!headerKeys.length || !group.cols?.length || !group.coordinates?.length) {
+                return [group];
+              }
+
+              const cols: number[] = [...group.cols].sort((a, b) => a - b);
+              const textBlocks = group.coordinates.filter(
+                block => block?.str?.trim() && [block.x, block.width].every(Number.isFinite)
+              );
+              const emptyColumns = cols
+                .slice(0, -1)
+                .map(
+                  (left, index) =>
+                    !textBlocks.some(block => block.x < cols[index + 1] - 0.5 && block.x + block.width > left + 0.5)
+                );
+              const headerTexts = headerKeys
+                .sort((a, b) => Number(b.split('-')[0]) - Number(a.split('-')[0]))
+                .map(key => getRowCellTexts(group.headerRows[key], cols).map(normalizeCellText));
+              const parts = findSideBySideParts({ headerTexts, emptyColumns });
+
+              if (!parts) {
+                return [group];
+              }
+
+              const tables = parts.map(part => createSideBySideTable(group, cols.slice(part.first, part.last + 2)));
+
+              if (tables.some(table => !table)) {
+                return [group];
+              }
+
+              DEBUG_LOG &&
+                console.error('[SIDE-BY-SIDE TABLES]', { tables: parts.length, columns: parts.map(part => part.last - part.first + 1) });
+
+              return tables;
+            }
+
+            function createSideBySideTable(group: any, partCols: number[]): any | null {
+              const left = partCols[0];
+              const right = partCols[partCols.length - 1];
+              const isInside = (item: any): boolean => {
+                const centerX = item.x + (item.width || 0) / 2;
+
+                return centerX >= left - lineMaxWidth && centerX <= right + lineMaxWidth;
+              };
+              // a horizontal rule that runs over several tables is cut to the width of this one
+              const clipEdge = (edge: any): any[] => {
+                const isHorizontal = edge.height < lineMaxWidth && edge.width > lineMaxWidth;
+
+                if (!isHorizontal) {
+                  return isInside(edge) ? [edge] : [];
+                }
+
+                const from = Math.max(edge.x, left);
+                const to = Math.min(edge.x + edge.width, right);
+
+                if (!(to > from)) {
+                  return [];
+                }
+
+                return from === edge.x && to === edge.x + edge.width ? [edge] : [{ ...edge, x: from, width: to - from }];
+              };
+              const table = createGroup({
+                edges: (group.edges || []).flatMap(clipEdge),
+                rectangles: (group.rectangles || []).filter(isInside),
+                coordinates: group.coordinates.filter(isInside),
+                tolerance: Infinity,
+                assuredRows: [...group.rows],
+                assuredCols: partCols,
+              })[0];
+
+              if (!table) {
+                return null;
+              }
+
+              return Object.assign(table, {
+                rows: [...group.rows],
+                cols: partCols,
+                x: [left, right],
+                y: [...group.y],
+                synthesizedRows: [...(group.synthesizedRows || [])],
+                headerRows: Object.fromEntries(
+                  Object.entries(group.headerRows).map(([key, blocks]) => [key, (blocks as any[]).filter(isInside)])
+                ),
+              });
             }
 
             function recoverSegmentedRuleTables(options: {
@@ -14831,11 +15329,22 @@ export function init({
                         gridItemsPairs[newFirstBorder] = newSecondBorder;
                         updateCycle(newSecondBorder);
                       } else {
-                        let aliasValue = calculateAliasValue(paddingBorders, assuredGridItems);
+                        const edgeAlias = getEdgeBandAlias(paddingBorders, assuredGridItems, maxDistance);
+                        const aliasValue = edgeAlias ?? calculateAliasValue(paddingBorders, assuredGridItems);
+
                         //let newSecondBorder = paddingBorders[paddingBorders.length - 1];
                         //gridItemsPairs[firstBorder] = newSecondBorder;
+                        DEBUG_LOG &&
+                          edgeAlias !== null &&
+                          console.error('[EDGE BAND ALIAS]', {
+                            type: gridItemsType,
+                            borders: paddingBorders.map(border => +border.toFixed(3)),
+                            aliasValue: +aliasValue.toFixed(3),
+                          });
+
                         updateAlias(paddingBorders, alias, aliasValue);
                       }
+
                       paddingBorders = [];
                     } else {
                       if (
@@ -14931,6 +15440,37 @@ export function init({
                 const middleIndex = Math.floor(length / 2);
                 return paddingBorders[middleIndex];
               }
+            }
+
+            /**
+ * An empty band wider than the allowed padding between two assured borders at the very edge of the grid
+ * (e.g. the last row of a table and the bottom rule of the frame around it) is not a double line.
+ * Averaging the two borders would destroy the border of the last row, so the border that touches
+ * the content is kept and the outer one is aliased to it.
+ * Returns null when the rule does not apply and the usual alias value has to be used.
+ */
+            function getEdgeBandAlias(paddingBorders: number[], assuredGridItems: number[], maxDistance: number): number | null {
+              const assuredBorders = paddingBorders.filter(border => assuredGridItems.includes(border));
+
+              if (assuredBorders.length < 2) {
+                return null;
+              }
+
+              const lowest = Math.min(...assuredBorders);
+              const highest = Math.max(...assuredBorders);
+
+              if (highest - lowest <= maxDistance) {
+                return null;
+              }
+
+              const touchesLowEdge = lowest === Math.min(...assuredGridItems);
+              const touchesHighEdge = highest === Math.max(...assuredGridItems);
+
+              if (touchesLowEdge === touchesHighEdge) {
+                return null;
+              }
+
+              return touchesLowEdge ? highest : lowest;
             }
 
             //Function for updating alias
@@ -15392,6 +15932,7 @@ export function init({
                 }
                 return true;
               });
+
               // We don’t allow the grid to degenerate into fewer than two rows.
               return filtered.length >= 2 ? filtered : gridRows;
             }
@@ -18864,9 +19405,12 @@ export function init({
             });
           }
 
-          return { tableGroups, pageGroups }
-
-        }).then(function ({ tableGroups, pageGroups }) {
+          return {
+            tableGroups,
+            pageGroups,
+            pageBlocks: coordinates
+          };
+        }).then(function ({ tableGroups, pageGroups, pageBlocks }) {
 
           for (let tableIndex = 0; tableIndex < tableGroups.length; tableIndex++) {
             let tableGroup = tableGroups[tableIndex];
@@ -18935,10 +19479,12 @@ export function init({
               const rowsCount = horizons.length - 1;
               const colsCount = verticles.length - 1;
               const table = {
-                array: Array.from({ length: rowsCount }, () => [...Array(colsCount)].map(i => ({ str: "" }))),
+                array: Array.from({ length: rowsCount }, () => [...Array(colsCount)].map(i => ({ str: '' }))),
                 html: null,
                 json: null,
-              }
+                htmlRows: null as HtmlRow[] | null,
+                headerRowCount: 0,
+              };
               const tablePos = Array.from({ length: rowsCount }, () => Array(colsCount).fill(null));
               // Columns where text PHYSICALLY lies. The text of a merged cell is stored in the merge root,
               // which may be a narrow pad column; that must not keep the pad column visible.
@@ -19388,6 +19934,8 @@ export function init({
                 return extendHeaderRowCountOverRowSpans(Math.min(count, gridRowsInChain));
               })();
 
+              table.headerRowCount = topHeaderRowCount;
+
               const COLLAPSE_GUTTER_COLUMNS = true;
               const modalTextHeight = +findMod(coordinates.map(item => item.height)) || 0;
               const gutterColumns = new Set<number>();
@@ -19466,7 +20014,7 @@ export function init({
                     ...(tableGroup?.rectanglesEdges || [])
                   ].filter(isBorderCarrier);
 
-                   // Adaptive tolerance: the thinner the real boundaries, the more accurate the matching
+                  // Adaptive tolerance: the thinner the real boundaries, the more accurate the matching
                   let borderSize = tableGroup?.borderSize || 0.57;
                   let tolerance = Math.max(lineMaxWidth * 2, borderSize * 4, 2);
 
@@ -19478,7 +20026,9 @@ export function init({
 
                   // Fallback lines from the page, but only those that intersect with this table
                   let pageEdgesFiltered = [];
-                  if (pageGroup) {
+
+                  // the page-level rules around a table that sits inside a container belong to the container
+                  if (pageGroup && !tableGroup?.hasContainerFrame) {
                     let candidates = [
                       ...(pageGroup.edges || []),
                       ...(pageGroup.rectanglesEdges || [])
@@ -19706,7 +20256,7 @@ export function init({
                   const outerRuleReach = Math.max(lineMaxWidth * 2, borderSize * 4, 2);
                   const outerTableWidth = tableBBox.x[1] - tableBBox.x[0];
 
-                  const outerRuleEdges = (pageGroup?.edges || []).filter((edge: any) => {
+                  const outerRuleEdges = tableGroup?.hasContainerFrame ? [] : (pageGroup?.edges || []).filter((edge: any) => {
                     if (!isBorderCarrier(edge)) {
                       return false;
                     }
@@ -20012,46 +20562,37 @@ export function init({
                     blankRows.add(r);
                   }
 
-                  let html = `<table style="border-collapse:collapse;">` + '\n';
-                  html += '<thead>\n';
+
+                  const htmlRows: HtmlRow[] = [];
 
                   for (let r = 0; r < table.array.length; r++) {
-                    if (!table.array[r]) {
+                    if (!table.array[r] || blankRows.has(r)) {
                       continue;
                     }
-                    let tagName = r < headerRowCount ? 'th' : 'td';
-                    if (r === headerRowCount) {
-                      html += '</thead>\n<tbody>\n';
-                    }
-                    if (blankRows.has(r)) {
-                      continue;
-                    }
-                    html += `<tr>\n`;
+
+                    const tagName = r < headerRowCount ? 'th' : 'td';
+                    const cells: HtmlCell[] = [];
 
                     for (let c = 0; c < table.array[r].length; c++) {
                       const r_c = `${r}-${c}`;
-                      if (mergeAlias[r_c]) continue;
 
-                      if (!table.array[r][c]) {
-                        continue;
-                      }
+                      if (mergeAlias[r_c]) continue;
+                      if (!table.array[r][c]) continue;
 
                       const spanWidth = merges[r_c]?.width || 1;
                       let visibleSpan = spanWidth;
+
                       for (let k = c; k < c + spanWidth; k++) {
                         if (gutterColumns.has(k)) {
                           visibleSpan--;
                         }
                       }
-                      if (visibleSpan <= 0) {
-                        continue;
-                      }
 
-                      let fillColor = table.array[r][c]['fillColor'];
-                      let textColor = table.array[r][c]['textColor'];
-                      // Defining the colors of the 4 sides of the cell
-                      let cellBorders = { top: null, right: null, bottom: null, left: null };
+                      if (visibleSpan <= 0) continue;
 
+                      const fillColor = table.array[r][c]['fillColor'];
+                      const textColor = table.array[r][c]['textColor'];
+                      const cellBorders = { top: null, right: null, bottom: null, left: null };
                       const mergeInfo = merges[r_c];
                       const rowSpan = mergeInfo ? mergeInfo.height : 1;
                       const colSpan = mergeInfo ? mergeInfo.width : 1;
@@ -20060,169 +20601,55 @@ export function init({
                       cellBorders.bottom = pickSideColor(horizontalPlan[r + rowSpan]?.slice(c, c + colSpan));
                       cellBorders.left = pickSideColor(verticalPlan[c]?.slice(r, r + rowSpan));
                       cellBorders.right = pickSideColor(verticalPlan[c + colSpan]?.slice(r, r + rowSpan));
+
                       let borderStyle = '';
+
                       if (cellBorders.top) borderStyle += `border-top: 1px solid ${cellBorders.top};`;
                       if (cellBorders.right) borderStyle += `border-right: 1px solid ${cellBorders.right};`;
                       if (cellBorders.bottom) borderStyle += `border-bottom: 1px solid ${cellBorders.bottom};`;
                       if (cellBorders.left) borderStyle += `border-left: 1px solid ${cellBorders.left};`;
-
-                      if (textColor) {
-                        borderStyle += `color: ${textColor};`;
-                      }
+                      if (textColor) borderStyle += `color: ${textColor};`;
 
                       const cellData = table.array[r][c];
-                      const lineBreaksToHtml = (text: string) => text.replace(/\n/gim, '<br>');
+                      const lineBreaksToHtml = (value: string) => value.replace(/\n/gim, '<br>');
                       const text = cellData['str'] || ' ';
                       let safeStr = lineBreaksToHtml(text);
 
                       if (cellData['sup']?.length) {
-                        let html = '';
+                        let markup = '';
                         let position = 0;
 
                         cellData['sup'].forEach(([start, end]) => {
-                          html += lineBreaksToHtml(text.slice(position, start))
-                            + '<sup>' + text.slice(start, end) + '</sup>';
+                          markup += lineBreaksToHtml(text.slice(position, start)) + '<sup>' + text.slice(start, end) + '</sup>';
                           position = end;
                         });
 
-                        safeStr = html + lineBreaksToHtml(text.slice(position));
-                      }
-                      let cell = `<${tagName} style="${borderStyle}${fillColor ? ` background-color: ${fillColor};` : ''}"`;
-
-                      // if (merges[r_c]) {
-                      //   if (merges[r_c].width > 1) cell += ` colspan="${merges[r_c].width}"`;
-                      //   if (merges[r_c].height > 1) cell += ` rowspan="${merges[r_c].height}"`;
-                      // }
-
-                      if (visibleSpan > 1) {
-                        cell += ` colspan="${visibleSpan}"`;
-                      }
-                      if ((merges[r_c]?.height || 1) > 1) {
-                        cell += ` rowspan="${merges[r_c].height}"`;
+                        safeStr = markup + lineBreaksToHtml(text.slice(position));
                       }
 
-                      cell += `>${safeStr}</${tagName}>\n`;
-                      html += cell;
+                      cells.push({
+                        col: c,
+                        tagName,
+                        style: `${borderStyle}${fillColor ? ` background-color: ${fillColor};` : ''}`,
+                        colSpan: visibleSpan,
+                        rowSpan: merges[r_c]?.height || 1,
+                        content: safeStr,
+                      });
                     }
-                    html += '</tr>\n';
+
+                    htmlRows.push({ row: r, isHeader: r < headerRowCount, cells });
                   }
-                  html += '</tbody>\n</table>';
-                  return html;
+
+                  table.htmlRows = htmlRows;
+
+                  return renderTableHtml(htmlRows);
                 } catch (err) {
                   throw err;
                 }
               })();
 
               // Generate JSON table
-              table.json = (() => {
-                try {
-                  const headerRowCount = topHeaderRowCount;//Object.keys(headerRows).length;
-                  let headerRowsKeys = Object.keys(tableGroup.headerRows).sort((a: any, b: any) => b - a);
-                  let clonedArray = JSON.parse(JSON.stringify(table.array));
-
-                  // Protected formatHeader
-                  let formatHeader = (str) => {
-                    if (str === undefined || str === null) return '';
-                    return String(str).replace(/\n/gim, ' ').trim();
-                  };
-
-                  // Process merged cells (clones content in merged cells)
-                  Object.keys(merges).forEach((key) => {
-                    const { row, col, arr } = merges[key];
-                    if (!clonedArray[row] || !clonedArray[row][col]) {
-                      return;
-                    }
-                    const mainContent = clonedArray[row][col]['str'] || '';
-                    arr.forEach((cellKey) => {
-                      const [mergeRow, mergeCol] = cellKey.split("-").map(Number);
-                      if (clonedArray[mergeRow] && clonedArray[mergeRow][mergeCol]) {
-                        clonedArray[mergeRow][mergeCol]['str'] = mainContent;
-                      } else {
-                      }
-                    });
-                  });
-
-                  const PATH_SEP = '>';
-                  const PATH_SPLIT_RE = /[^>]+/g;
-
-                  function generateHeaderPaths(headers) {
-                    // If no header rows were found at all (headerRowCount === 0),
-                    // headers[0] does not exist—previously, this would cause the entire
-                    // extractTableData() function to crash. Instead of crashing, we simply do not construct the
-                    // header paths; the code below is now capable of handling an empty headerPaths
-                    // (`!headerPaths[colIndex]`—it won’t crash; it just won’t set
-                    // a value for that column).
-                    if (!headers.length || !headers[0]?.length) {
-                      return [];
-                    }
-
-                    let paths = [];
-                    for (let i = 0; i < headers[0].length; i++) {
-                      let path = formatHeader(headers[0][i]?.str);
-                      for (let j = 1; j < headers.length; j++) {
-                        let currentHeader = formatHeader(headers[j][i]?.str);
-                        let prevHeader = formatHeader(headers[j - 1][i]?.str);
-                        if (currentHeader && currentHeader !== prevHeader) {
-                          path += `${PATH_SEP}${currentHeader}`;
-                        }
-                      }
-                      paths.push(path);
-                    }
-                    return paths;
-                  }
-
-                  function addDuplicateIndexes(paths, separator?) {
-                    const counts = new Map();
-                    separator = separator || '.'
-                    for (const path of paths) {
-                      counts.set(path, (counts.get(path) ?? 0) + 1);
-                    }
-
-                    const indexes = new Map();
-
-                    return paths.map(path => {
-                      if (counts.get(path) === 1) return path;
-
-                      const index = indexes.get(path) ?? 0;
-                      indexes.set(path, index + 1);
-
-                      return `${path}${separator}${index}`;
-                    });
-                  }
-
-                  // A numbering row labels the columns for the reader, it must not leak into the keys
-                  const headerRowsForPaths = clonedArray
-                    .slice(0, topHeaderRowCount) //.slice(0, headerRowsKeys.length)
-                    .filter(row => !isSequentialIndexRow(
-                      row.map(cell => (cell?.str || '').trim())//!BUGFIX no json data inside colums without titles //old:.filter(Boolean)
-                    ));
-
-                  let headerPaths = addDuplicateIndexes(generateHeaderPaths(headerRowsForPaths), PATH_SEP);
-
-                  let jsonData = clonedArray.slice(headerRowCount).map((row, rowIdx) => {
-                    let obj = {};
-                    row.forEach((col, colIndex) => {
-                      let key = headerPaths[colIndex];
-                      //if (!headerPaths[colIndex]) { return;} //!BUGFIX no json data inside colums without titles
-                      let str = row[colIndex]?.str
-                        ?.trim()
-                        ?.replace(LEADER_TRAILING_RUN, '') || '';
-                      if (str) {
-                        deepSet(obj, key, str, {
-                          create: true,
-                          separator: PATH_SEP,
-                          customSplitRegExp: PATH_SPLIT_RE
-                        });
-                      }
-                    });
-                    return obj;
-                  })
-                    .filter(row => Object.keys(row).length > 0);//remove empty rows data
-                  return jsonData;
-                } catch (err) {
-                  throw err;
-                }
-              })();
+              table.json = buildTableJson(table.array, merges, topHeaderRowCount);
 
               return {
                 table,
@@ -20247,11 +20674,13 @@ export function init({
 
             // A table needs at least a header and one body row: a single line of text is not a table.
             const nonEmptyRows = tableData.table.array.filter(row =>
-              row.some(cell => (cell?.str || '').trim().length > 0),
+              row.some(cell => (cell?.str || '').trim().length > 0)
             ).length;
+            // a continuation can legitimately hold a single row (the last one that did not fit on the previous page)
+            const minNonEmptyRows = tableGroup.isContinuationCandidate ? 1 : 2;
 
             // A grid without any text is a decoration (a filled box, a frame, shadows), not a table
-            if (tableData.table.array.length && nonEmptyRows >= 2) {
+            if (tableData.table.array.length && nonEmptyRows >= minNonEmptyRows) {
               tableGroup.tableData = tableData;
             }
           }
@@ -20314,31 +20743,53 @@ export function init({
             }
           }
 
-          result.pageTables.push({
+          const ownGroups = tableGroups.filter(group => group.tableData);
+
+          return {
             page: pageNum,
-            tableGroups: tableGroups.filter(group => group.tableData),
-            pageGroup: pageGroups[0]
-          });
-          result.currentPage++;
-          if ('function' === typeof (onProgress)) {
-            onProgress(result);
-          }
+            pageSize: { width: pageWidth, height: pageHeight },
+            pageBlocks,
+            tableGroups: ownGroups.filter(group => !group.isContinuationCandidate),
+            candidates: ownGroups.filter(group => group.isContinuationCandidate),
+            pageGroup: pageGroups[0],
+          } as ParsedPage;
 
         });
       });
     };
+
     async function runPages() {
+      const pageLinker = linkPages
+        ? createPageLinker({
+          numPages,
+          parsePage: loadPage,
+          findRegions: (hints, page) =>
+            searchContinuationRegions(hints, page.pageGroup?.rectangles || [], page.pageGroup?.edges || []),
+          trace: DEBUG_LOG ? (message, details) => console.error('[PAGE LINK]', message, details) : undefined,
+        })
+        : null;
+
       for (let idx = 0; idx < pagesToProcess.length; idx++) {
-        await loadPage(pagesToProcess[idx]);
-        await yieldToMain(); // we give control to the browser between the pages — the tab does not hang
+        const pageNum = pagesToProcess[idx];
+        const parsed = pageLinker ? await pageLinker.getLinkedPage(pageNum) : await loadPage(pageNum);
+
+        result.pageTables.push({ page: pageNum, tableGroups: parsed.tableGroups, pageGroup: parsed.pageGroup });
+        result.currentPage++;
+
+        if ('function' === typeof onProgress) {
+          onProgress(result);
+        }
+
+        await yieldToMain();// we give control to the browser between the pages — the tab does not hang
       }
+
       return result;
     }
     return runPages();
   };
 
   async function extractorRun(options) {
-    let { dataArray, onProgress, onSuccess, onError, pages, debug } = options;
+    const { dataArray, onProgress, onSuccess, onError, pages, debug, linkPages } = options;
 
     let docParams: any = { data: dataArray };
     if (standardFontDataUrl) {
@@ -20347,7 +20798,7 @@ export function init({
     let documentLoadingTask = await pdfjs.getDocument(docParams);
     let documentProxy = await documentLoadingTask.promise;
     try {
-      let extractorResults = await extractor({ doc: documentProxy, onProgress, pages, debugOptions: debug });
+      const extractorResults = await extractor({ doc: documentProxy, onProgress, pages, debugOptions: debug, linkPages });
       let results = { extractorResults, documentProxy };
       if (onSuccess) {
         onSuccess(results);
